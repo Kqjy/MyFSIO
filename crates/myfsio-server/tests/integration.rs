@@ -18065,3 +18065,95 @@ async fn test_ui_html_pages_send_content_security_policy_without_inline_scripts(
     assert_eq!(asset.status(), StatusCode::OK);
     assert!(asset.headers().get("content-security-policy").is_none());
 }
+
+#[tokio::test]
+async fn test_list_buckets_filtered_to_buckets_user_can_list() {
+    let (app, _tmp) = test_app_with_iam(serde_json::json!({
+        "version": 2,
+        "users": [
+            {
+                "user_id": "u-admin",
+                "display_name": "admin",
+                "enabled": true,
+                "access_keys": [{
+                    "access_key": TEST_ACCESS_KEY,
+                    "secret_key": TEST_SECRET_KEY,
+                    "status": "active"
+                }],
+                "policies": [{"bucket": "*", "actions": ["*"], "prefix": "*"}]
+            },
+            {
+                "user_id": "u-tenant",
+                "display_name": "tenant",
+                "enabled": true,
+                "access_keys": [{
+                    "access_key": "TENANTKEY",
+                    "secret_key": "TENANTSECRET",
+                    "status": "active"
+                }],
+                "policies": [{
+                    "bucket": "bucket-a",
+                    "actions": ["list", "read", "write", "delete"],
+                    "prefix": "*"
+                }]
+            }
+        ]
+    }));
+
+    for bucket in ["bucket-a", "bucket-b"] {
+        let resp = app
+            .clone()
+            .oneshot(signed_request(
+                Method::PUT,
+                &format!("/{}", bucket),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let tenant_get = |uri: &str| {
+        Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header("x-access-key", "TENANTKEY")
+            .header("x-secret-key", "TENANTSECRET")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let resp = app.clone().oneshot(tenant_get("/")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("<Name>bucket-a</Name>"));
+    assert!(!body.contains("bucket-b"));
+
+    let resp = app.clone().oneshot(tenant_get("/bucket-b")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(Method::GET, "/", Body::empty()))
+        .await
+        .unwrap();
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("<Name>bucket-a</Name>"));
+    assert!(body.contains("<Name>bucket-b</Name>"));
+}

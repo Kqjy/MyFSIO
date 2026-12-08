@@ -844,6 +844,9 @@ async fn authorize_request(
             ) {
                 return Ok(());
             }
+            if *method == Method::GET {
+                return Ok(());
+            }
             return Err(S3Error::new(S3ErrorCode::AccessDenied, "Access denied"));
         }
         return Err(S3Error::new(

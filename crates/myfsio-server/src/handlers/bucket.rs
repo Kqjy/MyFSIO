@@ -7,9 +7,14 @@ pub async fn list_buckets(
     request: axum::extract::Request,
 ) -> Response {
     let (owner_id, owner_display) = caller_owner(&state, &request);
+    let principal = request
+        .extensions()
+        .get::<myfsio_common::types::Principal>()
+        .cloned();
 
     match state.storage.list_buckets().await {
         Ok(buckets) => {
+            let buckets = visible_buckets(&state, principal.as_ref(), buckets).await;
             let xml = myfsio_xml::response::list_buckets_xml(
                 &owner_id,
                 &owner_display,
@@ -20,6 +25,34 @@ pub async fn list_buckets(
         }
         Err(e) => storage_err_response(e),
     }
+}
+
+async fn visible_buckets(
+    state: &AppState,
+    principal: Option<&myfsio_common::types::Principal>,
+    buckets: Vec<myfsio_common::types::BucketMeta>,
+) -> Vec<myfsio_common::types::BucketMeta> {
+    let Some(principal) = principal else {
+        return Vec::new();
+    };
+    let ctx = myfsio_auth::policy::RequestContext::for_principal(Some(principal));
+    if state.iam.authorize_with_context(
+        principal,
+        None,
+        "list",
+        Some("s3:ListAllMyBuckets"),
+        None,
+        &ctx,
+    ) {
+        return buckets;
+    }
+    let mut visible = Vec::new();
+    for bucket in buckets {
+        if crate::middleware::ui_can_see_bucket(state, principal, &bucket.name).await {
+            visible.push(bucket);
+        }
+    }
+    visible
 }
 
 pub(super) fn caller_owner(
