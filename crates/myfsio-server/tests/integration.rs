@@ -20069,6 +20069,33 @@ async fn test_sigv4_rejects_non_utf8_content_sha256() {
     );
     let (status, body) = status_and_body(&app, req).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{}", body);
+
+    let mut dup_header = sigv4_header_signed(
+        &SigV4Spec::new(Method::GET, "/utf-bkt", "UNSIGNED-PAYLOAD"),
+        b"",
+    );
+    dup_header.headers_mut().append(
+        "x-amz-content-sha256",
+        axum::http::HeaderValue::from_static("not-a-hash"),
+    );
+    let (status, body) = status_and_body(&app, dup_header).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{}", body);
+
+    let mut dup_presigned = sigv4_presigned(&SigV4Spec::new(
+        Method::PUT,
+        "/utf-bkt/k",
+        "UNSIGNED-PAYLOAD",
+    ));
+    dup_presigned.headers_mut().append(
+        "x-amz-content-sha256",
+        axum::http::HeaderValue::from_static("UNSIGNED-PAYLOAD"),
+    );
+    dup_presigned.headers_mut().append(
+        "x-amz-content-sha256",
+        axum::http::HeaderValue::from_static("not-a-hash"),
+    );
+    let (status, body) = status_and_body(&app, dup_presigned).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{}", body);
 }
 
 #[tokio::test]

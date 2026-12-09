@@ -1900,9 +1900,11 @@ fn validate_request_payload_hash(
             "Invalid x-amz-content-sha256 value",
         )
     };
-    let payload_hash = match req.headers().get("x-amz-content-sha256") {
-        None => return Ok("UNSIGNED-PAYLOAD".to_string()),
-        Some(v) => v.to_str().map_err(|_| invalid())?,
+    let mut values = req.headers().get_all("x-amz-content-sha256").iter();
+    let payload_hash = match (values.next(), values.next()) {
+        (None, _) => return Ok("UNSIGNED-PAYLOAD".to_string()),
+        (Some(_), Some(_)) => return Err(invalid()),
+        (Some(v), None) => v.to_str().map_err(|_| invalid())?,
     };
     if is_streaming_payload_marker(payload_hash) {
         if reject_signed_streaming && payload_hash != "STREAMING-UNSIGNED-PAYLOAD-TRAILER" {
