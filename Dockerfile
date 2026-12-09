@@ -22,15 +22,17 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /app/data \
     && useradd -m -u 1000 myfsio \
-    && chown -R myfsio:myfsio /app
+    && chown myfsio:myfsio /app/data
 
 COPY --from=builder /build/target/release/myfsio-server /usr/local/bin/myfsio-server
 COPY --from=builder /build/crates/myfsio-server/templates /app/templates
 COPY --from=builder /build/crates/myfsio-server/static /app/static
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 
-RUN chmod +x /app/docker-entrypoint.sh \
-    && chown -R myfsio:myfsio /app
+RUN chmod 755 /app/docker-entrypoint.sh \
+    && chown -R root:root /app/templates /app/static /app/docker-entrypoint.sh \
+    && chmod -R a+rX,go-w /app/templates /app/static \
+    && chown myfsio:myfsio /app/data
 
 USER myfsio
 
