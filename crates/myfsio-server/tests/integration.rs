@@ -1837,6 +1837,63 @@ async fn test_ui_pdf_preview_rejects_mismatched_magic() {
 }
 
 #[tokio::test]
+async fn test_ui_preview_neutralizes_script_capable_types() {
+    let (state, _tmp) = test_ui_state();
+    let bucket_name = "preview-xss";
+    state.storage.create_bucket(bucket_name).await.unwrap();
+    let cases = [
+        (
+            "feed.xml",
+            "application/atom+xml",
+            "text/plain; charset=utf-8",
+        ),
+        (
+            "math.xml",
+            "application/mathml+xml",
+            "text/plain; charset=utf-8",
+        ),
+        ("style.xsl", "text/xsl", "text/plain; charset=utf-8"),
+        ("page.html", "", "text/plain; charset=utf-8"),
+        ("photo.png", "application/rss+xml", "image/png"),
+        ("notes.txt", "text/plain", "text/plain"),
+    ];
+    for (key, content_type, _) in cases {
+        put_website_object(
+            &state,
+            bucket_name,
+            key,
+            "<a:script xmlns:a=\"http://www.w3.org/1999/xhtml\">alert(1)</a:script>",
+            content_type,
+        )
+        .await;
+    }
+    let (session_id, _csrf) = authenticated_ui_session(&state);
+    let app = myfsio_server::create_ui_router(state);
+
+    for (key, _, expected) in cases {
+        let response = app
+            .clone()
+            .oneshot(ui_request(
+                Method::GET,
+                &format!("/ui/buckets/{}/objects/{}/preview", bucket_name, key),
+                &session_id,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{key}");
+        let headers = response.headers();
+        assert_eq!(headers.get("content-type").unwrap(), expected, "{key}");
+        assert_eq!(
+            headers.get("content-security-policy").unwrap(),
+            "default-src 'none'; sandbox",
+            "{key}"
+        );
+        assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    }
+}
+
+#[tokio::test]
 async fn test_ui_bucket_detail_hides_buckets_the_user_cannot_list() {
     let (state, _tmp) = test_ui_state();
     state.storage.create_bucket("visible-bucket").await.unwrap();

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Datelike, Timelike, Utc};
@@ -1167,24 +1167,44 @@ fn build_zip_archive(entries: Vec<(String, Vec<u8>, DateTime<Utc>)>) -> Result<V
     Ok(output)
 }
 
-fn dangerous_preview_content_type(content_type: Option<&str>, key: &str) -> Option<String> {
-    let guessed = content_type
-        .map(|value| value.to_ascii_lowercase())
-        .unwrap_or_else(|| {
-            mime_guess::from_path(key)
-                .first_raw()
-                .unwrap_or("application/octet-stream")
-                .to_ascii_lowercase()
-        });
+const PREVIEW_SANDBOX_POLICY: &str = "default-src 'none'; sandbox";
 
-    match guessed.split(';').next().unwrap_or_default().trim() {
-        "text/html"
-        | "text/xml"
-        | "application/xml"
-        | "application/xhtml+xml"
-        | "image/svg+xml" => Some("text/plain; charset=utf-8".to_string()),
-        _ => None,
+fn is_safe_inline_preview_type(mime: &str) -> bool {
+    matches!(
+        mime,
+        "text/plain"
+            | "application/json"
+            | "application/pdf"
+            | "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/bmp"
+    ) || ((mime.starts_with("audio/") || mime.starts_with("video/")) && !mime.contains("xml"))
+}
+
+fn normalized_mime(value: &str) -> String {
+    value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn safe_preview_content_type(content_type: Option<&str>, key: &str) -> String {
+    let stored = content_type
+        .map(normalized_mime)
+        .filter(|value| !value.is_empty());
+    if let Some(stored) = stored.filter(|value| is_safe_inline_preview_type(value)) {
+        return stored;
     }
+    mime_guess::from_path(key)
+        .first_raw()
+        .map(normalized_mime)
+        .filter(|value| is_safe_inline_preview_type(value))
+        .unwrap_or_else(|| "text/plain; charset=utf-8".to_string())
 }
 
 fn is_pdf_preview(content_type: Option<&str>, key: &str) -> bool {
@@ -3162,8 +3182,9 @@ async fn serve_object_download_or_preview(
             "attachment; filename=\"{}\"",
             safe_attachment_filename(&key)
         ));
-    } else if let Some(forced) = dangerous_preview_content_type(content_type.as_deref(), &key) {
-        query.response_content_type = Some(forced);
+    } else {
+        query.response_content_type =
+            Some(safe_preview_content_type(content_type.as_deref(), &key));
     }
 
     let bucket_for_log = bucket.clone();
@@ -3179,6 +3200,17 @@ async fn serve_object_download_or_preview(
     response
         .headers_mut()
         .insert("x-content-type-options", "nosniff".parse().unwrap());
+    let served_pdf = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| normalized_mime(v) == "application/pdf");
+    if !is_download && !served_pdf {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(PREVIEW_SANDBOX_POLICY),
+        );
+    }
     if !response.status().is_success() {
         let content_type = response
             .headers()
