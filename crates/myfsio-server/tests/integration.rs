@@ -20509,22 +20509,31 @@ async fn send_post_form(
     bucket: &str,
     fields: &[(String, String)],
 ) -> axum::response::Response {
+    send_post_form_with_headers(app, bucket, fields, &[]).await
+}
+
+async fn send_post_form_with_headers(
+    app: &axum::Router,
+    bucket: &str,
+    fields: &[(String, String)],
+    extra_headers: &[(&str, &str)],
+) -> axum::response::Response {
     let boundary = "----PostFormSecurityBoundary";
     let body = multipart_form_body(boundary, fields, Some(("file", b"payload")));
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/{}", bucket))
+        .header("x-access-key", TEST_ACCESS_KEY)
+        .header("x-secret-key", TEST_SECRET_KEY)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={}", boundary),
+        );
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, *value);
+    }
     app.clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/{}", bucket))
-                .header("x-access-key", TEST_ACCESS_KEY)
-                .header("x-secret-key", TEST_SECRET_KEY)
-                .header(
-                    "content-type",
-                    format!("multipart/form-data; boundary={}", boundary),
-                )
-                .body(Body::from(body))
-                .unwrap(),
-        )
+        .oneshot(builder.body(Body::from(body)).unwrap())
         .await
         .unwrap()
 }
@@ -20710,4 +20719,147 @@ async fn test_post_form_applies_bucket_default_encryption() {
         .await
         .unwrap();
     assert_eq!(body_string(get).await, "payload");
+}
+
+#[tokio::test]
+async fn test_post_form_ignores_unsigned_governance_bypass_header() {
+    let (app, tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/form-gov", Body::empty()))
+        .await
+        .unwrap();
+    app.clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/form-gov/k",
+            Body::from("legacy"),
+        ))
+        .await
+        .unwrap();
+    enable_versioning(&app, "form-gov").await;
+    app.clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/form-gov/k",
+            Body::from("real-v1"),
+        ))
+        .await
+        .unwrap();
+    let retain_until = (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339();
+    let retention_json = serde_json::json!({
+        "mode": "GOVERNANCE",
+        "retain_until_date": retain_until,
+    })
+    .to_string();
+    write_archived_null_lock(
+        &tmp,
+        "form-gov",
+        "k",
+        serde_json::json!({ "__object_retention__": retention_json }),
+    )
+    .await;
+    suspend_versioning(&app, "form-gov").await;
+
+    let resp = send_post_form_with_headers(
+        &app,
+        "form-gov",
+        &post_form_auth_fields("k"),
+        &[("x-amz-bypass-governance-retention", "true")],
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "presigned POST must not honor an unsigned governance bypass header"
+    );
+}
+
+#[tokio::test]
+async fn test_post_form_bucket_policy_sees_form_sse_condition() {
+    let (app, _tmp) = test_app_encrypted().await;
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/form-sse-cond", Body::empty()))
+        .await
+        .unwrap();
+    let policy = r#"{
+      "Version": "2012-10-17",
+      "Statement": [{
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:PutObject",
+        "Resource": "arn:aws:s3:::form-sse-cond/*",
+        "Condition": {"StringNotEquals": {"s3:x-amz-server-side-encryption": "AES256"}}
+      }]
+    }"#;
+    assert_eq!(
+        put_policy_doc(&app, "form-sse-cond", policy).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let plain = send_post_form(&app, "form-sse-cond", &post_form_auth_fields("plain.bin")).await;
+    assert_eq!(plain.status(), StatusCode::FORBIDDEN);
+
+    let mut fields = post_form_auth_fields("enc.bin");
+    fields.push((
+        "x-amz-server-side-encryption".to_string(),
+        "AES256".to_string(),
+    ));
+    let encrypted = send_post_form(&app, "form-sse-cond", &fields).await;
+    assert!(
+        encrypted.status().is_success(),
+        "got {}",
+        encrypted.status()
+    );
+}
+
+#[tokio::test]
+async fn test_post_form_rejects_malformed_credential_scope() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/form-scope", Body::empty()))
+        .await
+        .unwrap();
+    let mut bad_date = post_form_auth_fields("d.bin");
+    for field in bad_date.iter_mut() {
+        if field.0 == "x-amz-date" {
+            field.1 = "20260426junk".to_string();
+        }
+    }
+    assert_eq!(
+        send_post_form(&app, "form-scope", &bad_date).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut empty_region = post_form_auth_fields("r.bin");
+    for field in empty_region.iter_mut() {
+        if field.0 == "x-amz-credential" {
+            field.1 = field.1.replace("/us-east-1/", "//");
+        }
+    }
+    assert_eq!(
+        send_post_form(&app, "form-scope", &empty_region)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn test_post_form_encrypted_invalid_key_leaves_no_temp_files() {
+    let (app, tmp) = test_app_encrypted().await;
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/form-leak", Body::empty()))
+        .await
+        .unwrap();
+    let mut fields = post_form_auth_fields("../escape");
+    fields.push((
+        "x-amz-server-side-encryption".to_string(),
+        "AES256".to_string(),
+    ));
+    let resp = send_post_form(&app, "form-leak", &fields).await;
+    assert!(!resp.status().is_success(), "got {}", resp.status());
+    let tmp_dir = tmp.path().join(".myfsio.sys").join("tmp");
+    let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir)
+        .map(|entries| entries.filter_map(Result::ok).collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "leaked temp files: {:?}", leftovers);
 }

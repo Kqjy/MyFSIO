@@ -31,6 +31,7 @@ fn invalid_policy(message: impl Into<String>) -> Response {
 
 fn post_form_request_context(
     principal: &myfsio_common::types::Principal,
+    fields: &HashMap<String, String>,
 ) -> myfsio_auth::policy::RequestContext {
     let request_ctx = crate::middleware::current_request_context(None);
     let mut ctx = myfsio_auth::policy::RequestContext::for_principal(Some(principal));
@@ -45,6 +46,13 @@ fn post_form_request_context(
             ctx.set_multi(key, values.to_vec());
         }
     }
+    for (name, value) in fields {
+        if name.starts_with("x-amz-") {
+            ctx.set(&format!("s3:{}", name), value.trim().to_string());
+        }
+    }
+    ctx.set("s3:authType", "POST".to_string());
+    ctx.set("s3:signatureversion", "AWS4-HMAC-SHA256".to_string());
     ctx
 }
 
@@ -68,7 +76,6 @@ pub(super) async fn post_object_form_handler(
     state: &AppState,
     bucket: &str,
     content_type: &str,
-    headers: &HeaderMap,
     peer_marker: Option<&crate::middleware::ReplicationPeerRequest>,
     body: Body,
 ) -> Response {
@@ -317,11 +324,13 @@ pub(super) async fn post_object_form_handler(
     if credential_parts.len() != 5
         || credential_parts[3] != "s3"
         || credential_parts[4] != "aws4_request"
+        || credential_parts[2].is_empty()
         || credential_parts[1].len() != 8
         || !credential_parts[1].bytes().all(|b| b.is_ascii_digit())
-        || fields
-            .get("x-amz-date")
-            .is_some_and(|date| !date.starts_with(credential_parts[1]))
+        || fields.get("x-amz-date").is_some_and(|date| {
+            chrono::NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ").is_err()
+                || !date.starts_with(credential_parts[1])
+        })
     {
         return s3_error_response(S3Error::new(
             S3ErrorCode::InvalidArgument,
@@ -368,7 +377,7 @@ pub(super) async fn post_object_form_handler(
         ));
     };
     let policy_key = object_key.trim_start_matches(['/', '\\']);
-    let auth_ctx = post_form_request_context(&form_principal);
+    let auth_ctx = post_form_request_context(&form_principal, &fields);
     if let Err(err) = crate::middleware::authorize_action(
         state,
         Some(&form_principal),
@@ -472,17 +481,8 @@ pub(super) async fn post_object_form_handler(
         return response;
     }
 
-    let bypass_governance = governance_bypass_allowed(
-        state,
-        Some(&form_principal),
-        bucket,
-        Some(&object_key),
-        headers,
-    )
-    .await;
     if let Err(response) =
-        ensure_archived_null_lock_allows_overwrite(state, bucket, &object_key, bypass_governance)
-            .await
+        ensure_archived_null_lock_allows_overwrite(state, bucket, &object_key, false).await
     {
         return response;
     }
@@ -539,10 +539,6 @@ pub(super) async fn post_object_form_handler(
         if let Some(ref ck) = enc_ctx.customer_key {
             metadata.insert(SSE_C_KEY_MD5_META.to_string(), sse_c_key_md5(ck));
         }
-        let commit_options = myfsio_storage::traits::PutCommitOptions {
-            bypass_governance,
-            ..Default::default()
-        };
         match state
             .storage
             .put_object_prepared(
@@ -552,12 +548,15 @@ pub(super) async fn post_object_form_handler(
                 enc_size,
                 outcome.plaintext_md5_hex.clone(),
                 Some(metadata),
-                commit_options,
+                myfsio_storage::traits::PutCommitOptions::default(),
             )
             .await
         {
             Ok(m) => m,
-            Err(e) => return storage_err_response(e),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&prepared).await;
+                return storage_err_response(e);
+            }
         }
     } else {
         match state
