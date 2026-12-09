@@ -90,7 +90,7 @@ pub async fn create_bucket(
     Path(bucket): Path<String>,
     raw_query: axum::extract::RawQuery,
     _peer: Option<axum::extract::Extension<crate::middleware::ReplicationPeerRequest>>,
-    _principal: Option<axum::extract::Extension<myfsio_common::types::Principal>>,
+    principal: Option<axum::extract::Extension<myfsio_common::types::Principal>>,
     _streaming_sigv4: Option<axum::extract::Extension<crate::middleware::StreamingSigV4Context>>,
     headers: HeaderMap,
     body: Body,
@@ -132,7 +132,9 @@ pub async fn create_bucket(
             BucketSubresource::Notification => {
                 config::put_notification(&state, &bucket, body).await
             }
-            BucketSubresource::Logging => config::put_logging(&state, &bucket, body).await,
+            BucketSubresource::Logging => {
+                config::put_logging(&state, &bucket, principal.as_ref().map(|e| &e.0), body).await
+            }
             BucketSubresource::Location
             | BucketSubresource::PolicyStatus
             | BucketSubresource::Uploads

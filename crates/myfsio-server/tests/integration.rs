@@ -18717,7 +18717,11 @@ async fn test_put_bucket_acl_validates_xml_body_and_owner() {
 
     let current = app
         .clone()
-        .oneshot(signed_request(Method::GET, "/acl-strict?acl", Body::empty()))
+        .oneshot(signed_request(
+            Method::GET,
+            "/acl-strict?acl",
+            Body::empty(),
+        ))
         .await
         .unwrap();
     let current = String::from_utf8(
@@ -18759,4 +18763,85 @@ async fn test_put_bucket_acl_validates_xml_body_and_owner() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_put_logging_requires_write_access_to_target_bucket() {
+    const SCOPED_ACCESS_KEY: &str = "AKIASCOPEDLOGGING000";
+    const SCOPED_SECRET_KEY: &str = "scoped-logging-secret-key";
+    let (app, _tmp) = test_app_with_iam(serde_json::json!({
+        "version": 2,
+        "users": [
+            {
+                "user_id": "u-admin",
+                "display_name": "admin",
+                "enabled": true,
+                "access_keys": [{
+                    "access_key": TEST_ACCESS_KEY,
+                    "secret_key": TEST_SECRET_KEY,
+                    "status": "active"
+                }],
+                "policies": [{"bucket": "*", "actions": ["*"], "prefix": "*"}]
+            },
+            {
+                "user_id": "u-scoped",
+                "display_name": "scoped",
+                "enabled": true,
+                "access_keys": [{
+                    "access_key": SCOPED_ACCESS_KEY,
+                    "secret_key": SCOPED_SECRET_KEY,
+                    "status": "active"
+                }],
+                "policies": [{"bucket": "log-source", "actions": ["*"], "prefix": "*"}]
+            }
+        ]
+    }));
+
+    for bucket in ["/log-source", "/log-foreign"] {
+        app.clone()
+            .oneshot(signed_request(Method::PUT, bucket, Body::empty()))
+            .await
+            .unwrap();
+    }
+
+    let logging_xml = |target: &str| {
+        format!(
+            "<BucketLoggingStatus><LoggingEnabled><TargetBucket>{}</TargetBucket><TargetPrefix>logs/</TargetPrefix></LoggingEnabled></BucketLoggingStatus>",
+            target
+        )
+    };
+    let scoped_put = |target: &str| {
+        Request::builder()
+            .method(Method::PUT)
+            .uri("/log-source?logging")
+            .header("x-access-key", SCOPED_ACCESS_KEY)
+            .header("x-secret-key", SCOPED_SECRET_KEY)
+            .body(Body::from(logging_xml(target)))
+            .unwrap()
+    };
+
+    let foreign = app
+        .clone()
+        .oneshot(scoped_put("log-foreign"))
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    let missing = app
+        .clone()
+        .oneshot(scoped_put("log-missing"))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+    let own = app.clone().oneshot(scoped_put("log-source")).await.unwrap();
+    assert_eq!(own.status(), StatusCode::OK);
+
+    let admin = app
+        .oneshot(signed_request(
+            Method::PUT,
+            "/log-source?logging",
+            Body::from(logging_xml("log-foreign")),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(admin.status(), StatusCode::OK);
 }

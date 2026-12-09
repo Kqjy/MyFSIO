@@ -1434,7 +1434,12 @@ pub async fn delete_notification(state: &AppState, bucket: &str) -> Response {
     .await
 }
 
-pub async fn put_logging(state: &AppState, bucket: &str, body: Body) -> Response {
+pub async fn put_logging(
+    state: &AppState,
+    bucket: &str,
+    principal: Option<&myfsio_common::types::Principal>,
+    body: Body,
+) -> Response {
     match state.storage.bucket_exists(bucket).await {
         Ok(true) => {}
         Ok(false) => {
@@ -1520,6 +1525,21 @@ pub async fn put_logging(state: &AppState, bucket: &str, body: Body) -> Response
             .to_string(),
         enabled: true,
     };
+
+    if let Err(err) = crate::middleware::authorize_action(
+        state,
+        principal,
+        &cfg.target_bucket,
+        "write",
+        Some("s3:PutObject"),
+        None,
+        Some(true),
+        &crate::middleware::current_request_context(principal),
+    )
+    .await
+    {
+        return xml_error_response(err);
+    }
 
     match state.storage.bucket_exists(&cfg.target_bucket).await {
         Ok(true) => {}
