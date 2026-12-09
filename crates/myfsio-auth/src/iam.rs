@@ -1522,9 +1522,14 @@ impl IamService {
             if user.peer_site_id.is_some() {
                 return Err("Peer credentials cannot be modified via user-management".to_string());
             }
+            let index = user
+                .access_keys
+                .iter()
+                .position(|k| k.access_key == identifier)
+                .unwrap_or(0);
             let key = user
                 .access_keys
-                .first_mut()
+                .get_mut(index)
                 .ok_or_else(|| "User has no access keys".to_string())?;
             key.secret_key = new_sk.clone();
             Ok(key.access_key.clone())
@@ -1689,6 +1694,37 @@ mod tests {
         std::fs::write(tmp.path().join("iam.json"), valid_config()).unwrap();
         service.reload();
         assert!(service.get_secret_key("AKIATEST000000000000").is_some());
+    }
+
+    #[test]
+    fn rotate_secret_rotates_the_named_access_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = serde_json::json!({
+            "version": 2,
+            "users": [{
+                "user_id": "u-1",
+                "display_name": "admin",
+                "enabled": true,
+                "access_keys": [
+                    {"access_key": "AKIAFIRST00000000000", "secret_key": "first", "status": "active"},
+                    {"access_key": "AKIASECOND0000000000", "secret_key": "second", "status": "active"}
+                ],
+                "policies": [{"bucket": "*", "actions": ["*"], "prefix": "*"}]
+            }]
+        })
+        .to_string();
+        let service = service_with_config(tmp.path(), &config);
+
+        let rotated = service.rotate_secret("AKIASECOND0000000000").unwrap();
+        assert_eq!(rotated["access_key"], "AKIASECOND0000000000");
+        assert_eq!(
+            service.get_secret_key("AKIAFIRST00000000000").as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            service.get_secret_key("AKIASECOND0000000000").as_deref(),
+            rotated["secret_key"].as_str()
+        );
     }
 
     fn actions(list: &[&str]) -> Vec<String> {
