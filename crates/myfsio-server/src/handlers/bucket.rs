@@ -801,16 +801,8 @@ pub async fn post_bucket(
     if let Some(ct) = headers.get("content-type").and_then(|v| v.to_str().ok()) {
         if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
             let ct = ct.to_string();
-            return post_object_form_handler(
-                &state,
-                &bucket,
-                &ct,
-                &headers,
-                peer_marker,
-                principal_ref,
-                body,
-            )
-            .await;
+            return post_object_form_handler(&state, &bucket, &ct, &headers, peer_marker, body)
+                .await;
         }
     }
 

@@ -11949,9 +11949,6 @@ async fn test_form_post_respects_archived_null_legal_hold() {
 
     suspend_versioning(&app, "null-form").await;
 
-    let policy_json = r#"{"expiration":"2099-01-01T00:00:00Z"}"#;
-    let policy_b64 = B64.encode(policy_json.as_bytes());
-
     let date_stamp = "20260426";
     let region = "us-east-1";
     let service = "s3";
@@ -11959,6 +11956,17 @@ async fn test_form_post_respects_archived_null_legal_hold() {
         "{}/{}/{}/{}/aws4_request",
         TEST_ACCESS_KEY, date_stamp, region, service
     );
+    let policy_json = serde_json::json!({
+        "expiration": "2099-01-01T00:00:00Z",
+        "conditions": [
+            {"key": "k"},
+            {"x-amz-credential": credential},
+            {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+            {"x-amz-date": format!("{}T000000Z", date_stamp)},
+        ]
+    })
+    .to_string();
+    let policy_b64 = B64.encode(policy_json.as_bytes());
     let signing_key =
         myfsio_auth::sigv4::derive_signing_key(TEST_SECRET_KEY, date_stamp, region, service);
     let signature = myfsio_auth::sigv4::compute_post_policy_signature(&signing_key, &policy_b64);
@@ -15788,7 +15796,6 @@ async fn test_login_rate_limit_answers_json_callers_with_json() {
 fn post_form_auth_fields(key: &str) -> Vec<(String, String)> {
     use base64::engine::general_purpose::STANDARD as B64Std;
 
-    let policy_b64 = B64Std.encode(r#"{"expiration":"2099-01-01T00:00:00Z"}"#.as_bytes());
     let date_stamp = "20260426";
     let region = "us-east-1";
     let service = "s3";
@@ -15796,6 +15803,18 @@ fn post_form_auth_fields(key: &str) -> Vec<(String, String)> {
         "{}/{}/{}/{}/aws4_request",
         TEST_ACCESS_KEY, date_stamp, region, service
     );
+    let policy = serde_json::json!({
+        "expiration": "2099-01-01T00:00:00Z",
+        "conditions": [
+            ["starts-with", "$key", ""],
+            ["starts-with", "$content-type", ""],
+            ["starts-with", "$x-amz-server-side-encryption", ""],
+            {"x-amz-credential": credential},
+            {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+            {"x-amz-date": format!("{}T000000Z", date_stamp)},
+        ]
+    });
+    let policy_b64 = B64Std.encode(policy.to_string().as_bytes());
     let signing_key =
         myfsio_auth::sigv4::derive_signing_key(TEST_SECRET_KEY, date_stamp, region, service);
     let signature = myfsio_auth::sigv4::compute_post_policy_signature(&signing_key, &policy_b64);
@@ -20452,4 +20471,243 @@ async fn test_complete_multipart_rejects_empty_etag() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = String::from_utf8(body_bytes(resp).await).unwrap();
     assert!(body.contains("<Code>InvalidPart</Code>"), "{body}");
+}
+
+fn post_form_fields_with_policy(key: &str, policy: serde_json::Value) -> Vec<(String, String)> {
+    use base64::engine::general_purpose::STANDARD as B64Std;
+
+    let date_stamp = "20260426";
+    let credential = format!(
+        "{}/{}/us-east-1/s3/aws4_request",
+        TEST_ACCESS_KEY, date_stamp
+    );
+    let policy_b64 = B64Std.encode(policy.to_string().as_bytes());
+    let signing_key =
+        myfsio_auth::sigv4::derive_signing_key(TEST_SECRET_KEY, date_stamp, "us-east-1", "s3");
+    let signature = myfsio_auth::sigv4::compute_post_policy_signature(&signing_key, &policy_b64);
+    vec![
+        ("key".to_string(), key.to_string()),
+        ("policy".to_string(), policy_b64),
+        ("x-amz-credential".to_string(), credential),
+        (
+            "x-amz-algorithm".to_string(),
+            "AWS4-HMAC-SHA256".to_string(),
+        ),
+        ("x-amz-signature".to_string(), signature),
+    ]
+}
+
+fn post_form_scope_conditions() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"x-amz-credential": format!("{}/20260426/us-east-1/s3/aws4_request", TEST_ACCESS_KEY)}),
+        serde_json::json!({"x-amz-algorithm": "AWS4-HMAC-SHA256"}),
+    ]
+}
+
+async fn send_post_form(
+    app: &axum::Router,
+    bucket: &str,
+    fields: &[(String, String)],
+) -> axum::response::Response {
+    let boundary = "----PostFormSecurityBoundary";
+    let body = multipart_form_body(boundary, fields, Some(("file", b"payload")));
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/{}", bucket))
+                .header("x-access-key", TEST_ACCESS_KEY)
+                .header("x-secret-key", TEST_SECRET_KEY)
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={}", boundary),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_post_form_enforces_object_level_bucket_policy_deny() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/form-deny", Body::empty()))
+        .await
+        .unwrap();
+    let policy = r#"{
+      "Version": "2012-10-17",
+      "Statement": [{
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:PutObject",
+        "Resource": "arn:aws:s3:::form-deny/protected/*"
+      }]
+    }"#;
+    assert_eq!(
+        put_policy_doc(&app, "form-deny", policy).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let denied = send_post_form(&app, "form-deny", &post_form_auth_fields("protected/pwned")).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let allowed = send_post_form(&app, "form-deny", &post_form_auth_fields("open/ok")).await;
+    assert!(allowed.status().is_success(), "got {}", allowed.status());
+}
+
+#[tokio::test]
+async fn test_post_form_bucket_condition_uses_request_bucket() {
+    let (app, _tmp) = test_app();
+    for bucket in ["/form-bucket-a", "/form-bucket-b"] {
+        app.clone()
+            .oneshot(signed_request(Method::PUT, bucket, Body::empty()))
+            .await
+            .unwrap();
+    }
+    let mut conditions = post_form_scope_conditions();
+    conditions.push(serde_json::json!(["eq", "$bucket", "form-bucket-a"]));
+    conditions.push(serde_json::json!(["starts-with", "$key", ""]));
+    let policy =
+        serde_json::json!({"expiration": "2099-01-01T00:00:00Z", "conditions": conditions});
+    let mut fields = post_form_fields_with_policy("x.bin", policy);
+    fields.push(("bucket".to_string(), "form-bucket-a".to_string()));
+
+    let cross = send_post_form(&app, "form-bucket-b", &fields).await;
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+    let same = send_post_form(&app, "form-bucket-a", &fields).await;
+    assert!(same.status().is_success(), "got {}", same.status());
+}
+
+#[tokio::test]
+async fn test_post_form_rejects_incomplete_or_unknown_policies() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/form-policy", Body::empty()))
+        .await
+        .unwrap();
+    let mut key_conditions = post_form_scope_conditions();
+    key_conditions.push(serde_json::json!(["starts-with", "$key", ""]));
+    let mut unknown = key_conditions.clone();
+    unknown.push(serde_json::json!(["matches", "$key", ".*"]));
+
+    let cases = vec![
+        (
+            serde_json::json!({"conditions": key_conditions.clone()}),
+            "missing expiration",
+        ),
+        (
+            serde_json::json!({"expiration": "2099-01-01T00:00:00Z"}),
+            "missing conditions",
+        ),
+        (
+            serde_json::json!({"expiration": "2099-01-01T00:00:00Z", "conditions": unknown}),
+            "unknown operator",
+        ),
+    ];
+    for (policy, label) in cases {
+        let fields = post_form_fields_with_policy("p.bin", policy);
+        let resp = send_post_form(&app, "form-policy", &fields).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{}", label);
+        assert!(
+            body_string(resp).await.contains("InvalidPolicyDocument"),
+            "{}",
+            label
+        );
+    }
+
+    let policy =
+        serde_json::json!({"expiration": "2099-01-01T00:00:00Z", "conditions": key_conditions});
+    let mut extra = post_form_fields_with_policy("p.bin", policy.clone());
+    extra.push(("x-amz-meta-evil".to_string(), "1".to_string()));
+    assert_eq!(
+        send_post_form(&app, "form-policy", &extra).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let mut duplicate = post_form_fields_with_policy("p.bin", policy.clone());
+    duplicate.push(("Key".to_string(), "other.bin".to_string()));
+    assert_eq!(
+        send_post_form(&app, "form-policy", &duplicate)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let mut bad_scope = post_form_fields_with_policy("p.bin", policy);
+    for field in bad_scope.iter_mut() {
+        if field.0 == "x-amz-credential" {
+            field.1 = field.1.replace("/s3/", "/iam/");
+        }
+    }
+    assert_eq!(
+        send_post_form(&app, "form-policy", &bad_scope)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn test_post_form_rejects_too_many_fields() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/form-many", Body::empty()))
+        .await
+        .unwrap();
+    let mut fields = post_form_auth_fields("many.bin");
+    for i in 0..300 {
+        fields.push((format!("x-ignore-{}", i), "v".to_string()));
+    }
+    let resp = send_post_form(&app, "form-many", &fields).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(resp).await.contains("MaxMessageLengthExceeded"));
+}
+
+#[tokio::test]
+async fn test_post_form_applies_bucket_default_encryption() {
+    let (app, _tmp) = test_app_encrypted().await;
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/form-enc", Body::empty()))
+        .await
+        .unwrap();
+    let enc = r#"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>"#;
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/form-enc?encryption",
+            Body::from(enc),
+        ))
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "got {}", resp.status());
+
+    let resp = send_post_form(&app, "form-enc", &post_form_auth_fields("enc.bin")).await;
+    assert!(resp.status().is_success(), "got {}", resp.status());
+
+    let head = app
+        .clone()
+        .oneshot(signed_request(
+            Method::HEAD,
+            "/form-enc/enc.bin",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        head.headers().get("x-amz-server-side-encryption").unwrap(),
+        "AES256"
+    );
+    let get = app
+        .clone()
+        .oneshot(signed_request(
+            Method::GET,
+            "/form-enc/enc.bin",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_string(get).await, "payload");
 }

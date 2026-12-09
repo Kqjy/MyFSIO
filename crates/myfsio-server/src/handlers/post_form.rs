@@ -20,6 +20,34 @@ pub(super) fn post_form_field_limit_error(limit: u64) -> S3Error {
     )
 }
 
+const POST_FORM_MAX_TEXT_FIELDS: usize = 256;
+const POST_FORM_TOTAL_TEXT_LIMIT: usize = 4 * 1024 * 1024;
+
+const POST_FORM_UNCOVERED_FIELDS: [&str; 3] = ["policy", "x-amz-signature", "file"];
+
+fn invalid_policy(message: impl Into<String>) -> Response {
+    s3_error_response(S3Error::new(S3ErrorCode::InvalidPolicyDocument, message))
+}
+
+fn post_form_request_context(
+    principal: &myfsio_common::types::Principal,
+) -> myfsio_auth::policy::RequestContext {
+    let request_ctx = crate::middleware::current_request_context(None);
+    let mut ctx = myfsio_auth::policy::RequestContext::for_principal(Some(principal));
+    for key in [
+        "aws:SourceIp",
+        "aws:SecureTransport",
+        "aws:RequestedRegion",
+        "aws:UserAgent",
+        "aws:Referer",
+    ] {
+        if let Some(values) = request_ctx.get(key) {
+            ctx.set_multi(key, values.to_vec());
+        }
+    }
+    ctx
+}
+
 pub(super) async fn read_post_form_text(field: &mut multer::Field<'_>) -> Result<String, S3Error> {
     let mut bytes = bytes::BytesMut::new();
     loop {
@@ -42,7 +70,6 @@ pub(super) async fn post_object_form_handler(
     content_type: &str,
     headers: &HeaderMap,
     peer_marker: Option<&crate::middleware::ReplicationPeerRequest>,
-    principal: Option<&myfsio_common::types::Principal>,
     body: Body,
 ) -> Response {
     use base64::engine::general_purpose::STANDARD as B64;
@@ -145,12 +172,29 @@ pub(super) async fn post_object_form_handler(
     let mut fields: HashMap<String, String> = HashMap::new();
     let mut file_stream: Option<tokio::sync::mpsc::Receiver<std::io::Result<bytes::Bytes>>> = None;
     let mut file_name: Option<String> = None;
+    let mut text_bytes: usize = 0;
     while let Some(event) = event_rx.recv().await {
         match event {
             Err(err) => {
                 return s3_error_response(err);
             }
             Ok(PostFormEvent::Text { name, value }) => {
+                text_bytes = text_bytes.saturating_add(name.len() + value.len());
+                if fields.len() >= POST_FORM_MAX_TEXT_FIELDS
+                    || text_bytes > POST_FORM_TOTAL_TEXT_LIMIT
+                {
+                    return s3_error_response(S3Error::new(
+                        S3ErrorCode::MaxMessageLengthExceeded,
+                        "Your request was too big; too many or too large form fields",
+                    ));
+                }
+                let name = name.to_ascii_lowercase();
+                if fields.contains_key(&name) {
+                    return s3_error_response(S3Error::new(
+                        S3ErrorCode::InvalidArgument,
+                        format!("Duplicate form field: {}", name),
+                    ));
+                }
                 fields.insert(name, value);
             }
             Ok(PostFormEvent::File {
@@ -182,11 +226,7 @@ pub(super) async fn post_object_form_handler(
             ))
         }
     };
-    let signature = match fields
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("x-amz-signature"))
-        .map(|(_, v)| v.clone())
-    {
+    let signature = match fields.get("x-amz-signature").cloned() {
         Some(v) => v,
         None => {
             return s3_error_response(S3Error::new(
@@ -195,11 +235,7 @@ pub(super) async fn post_object_form_handler(
             ))
         }
     };
-    let credential = match fields
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("x-amz-credential"))
-        .map(|(_, v)| v.clone())
-    {
+    let credential = match fields.get("x-amz-credential").cloned() {
         Some(v) => v,
         None => {
             return s3_error_response(S3Error::new(
@@ -208,11 +244,7 @@ pub(super) async fn post_object_form_handler(
             ))
         }
     };
-    let algorithm = match fields
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("x-amz-algorithm"))
-        .map(|(_, v)| v.clone())
-    {
+    let algorithm = match fields.get("x-amz-algorithm").cloned() {
         Some(v) => v,
         None => {
             return s3_error_response(S3Error::new(
@@ -247,7 +279,10 @@ pub(super) async fn post_object_form_handler(
         }
     };
 
-    if let Some(exp) = policy_value.get("expiration").and_then(|v| v.as_str()) {
+    let Some(exp) = policy_value.get("expiration").and_then(|v| v.as_str()) else {
+        return invalid_policy("Policy must contain an expiration string");
+    };
+    {
         let normalized = exp.replace('Z', "+00:00");
         match chrono::DateTime::parse_from_rfc3339(&normalized) {
             Ok(exp_time) => {
@@ -274,18 +309,20 @@ pub(super) async fn post_object_form_handler(
         key_template.clone()
     };
 
-    let mut length_range: Option<(u64, u64)> = None;
-    if let Some(conditions) = policy_value.get("conditions").and_then(|v| v.as_array()) {
-        match validate_post_policy_conditions(bucket, &object_key, conditions, &fields) {
-            Ok(range) => length_range = range,
-            Err(msg) => {
-                return s3_error_response(S3Error::new(S3ErrorCode::AccessDenied, msg));
-            }
-        }
-    }
+    let Some(conditions) = policy_value.get("conditions").and_then(|v| v.as_array()) else {
+        return invalid_policy("Policy must contain a conditions array");
+    };
 
     let credential_parts: Vec<&str> = credential.split('/').collect();
-    if credential_parts.len() != 5 {
+    if credential_parts.len() != 5
+        || credential_parts[3] != "s3"
+        || credential_parts[4] != "aws4_request"
+        || credential_parts[1].len() != 8
+        || !credential_parts[1].bytes().all(|b| b.is_ascii_digit())
+        || fields
+            .get("x-amz-date")
+            .is_some_and(|date| !date.starts_with(credential_parts[1]))
+    {
         return s3_error_response(S3Error::new(
             S3ErrorCode::InvalidArgument,
             "Invalid credential format",
@@ -315,6 +352,38 @@ pub(super) async fn post_object_form_handler(
         ));
     }
 
+    let length_range =
+        match validate_post_policy_conditions(bucket, &object_key, conditions, &fields) {
+            Ok(range) => range,
+            Err(PostPolicyError::Invalid(msg)) => return invalid_policy(msg),
+            Err(PostPolicyError::Denied(msg)) => {
+                return s3_error_response(S3Error::new(S3ErrorCode::AccessDenied, msg));
+            }
+        };
+
+    let Some(form_principal) = state.iam.get_principal(access_key) else {
+        return s3_error_response(S3Error::new(
+            S3ErrorCode::AccessDenied,
+            "Invalid access key",
+        ));
+    };
+    let policy_key = object_key.trim_start_matches(['/', '\\']);
+    let auth_ctx = post_form_request_context(&form_principal);
+    if let Err(err) = crate::middleware::authorize_action(
+        state,
+        Some(&form_principal),
+        bucket,
+        "write",
+        Some("s3:PutObject"),
+        Some(policy_key),
+        Some(true),
+        &auth_ctx,
+    )
+    .await
+    {
+        return s3_error_response(err);
+    }
+
     let file_data = match file_stream {
         Some(rx) => rx,
         None => {
@@ -334,10 +403,7 @@ pub(super) async fn post_object_form_handler(
             }
         }
     }
-    let content_type_value = fields
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| v.clone());
+    let content_type_value = fields.get("content-type").cloned();
     if content_type_value
         .as_deref()
         .is_some_and(|value| value.parse::<axum::http::HeaderValue>().is_err())
@@ -361,11 +427,7 @@ pub(super) async fn post_object_form_handler(
         "x-amz-checksum-crc64nvme",
         "x-amz-sdk-checksum-algorithm",
     ] {
-        if let Some(value) = fields
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value)
-        {
+        if let Some(value) = fields.get(name) {
             let Ok(value) = value.parse() else {
                 return invalid_digest_response(format!("Invalid value for {}", name));
             };
@@ -378,8 +440,46 @@ pub(super) async fn post_object_form_handler(
     persist_additional_checksums(&checksum_headers, &mut metadata);
     object_lock::apply_default_retention(state, bucket, &mut metadata).await;
 
-    let bypass_governance =
-        governance_bypass_allowed(state, principal, bucket, Some(&object_key), headers).await;
+    let mut sse_headers = HeaderMap::new();
+    for name in [
+        "x-amz-server-side-encryption",
+        "x-amz-server-side-encryption-aws-kms-key-id",
+        "x-amz-server-side-encryption-customer-algorithm",
+        "x-amz-server-side-encryption-customer-key",
+        "x-amz-server-side-encryption-customer-key-md5",
+    ] {
+        if let Some(value) = fields.get(name) {
+            let Ok(value) = value.parse() else {
+                return s3_error_response(S3Error::new(
+                    S3ErrorCode::InvalidArgument,
+                    format!("Invalid value for {}", name),
+                ));
+            };
+            sse_headers.insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value,
+            );
+        }
+    }
+    if let Err(response) = validate_sse_request(state, &sse_headers) {
+        return response;
+    }
+    let resolved_enc_ctx = match resolve_encryption_context(state, bucket, &sse_headers).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    if let Err(response) = validate_kms_key_usable(state, resolved_enc_ctx.as_ref()).await {
+        return response;
+    }
+
+    let bypass_governance = governance_bypass_allowed(
+        state,
+        Some(&form_principal),
+        bucket,
+        Some(&object_key),
+        headers,
+    )
+    .await;
     if let Err(response) =
         ensure_archived_null_lock_allows_overwrite(state, bucket, &object_key, bypass_governance)
             .await
@@ -405,13 +505,69 @@ pub(super) async fn post_object_form_handler(
     };
     let boxed = admit_upload_stream(state, raw, disk_permit, &disk_tail);
 
-    let meta = match state
-        .storage
-        .put_object(bucket, &object_key, boxed, Some(metadata))
-        .await
-    {
-        Ok(m) => m,
-        Err(e) => return storage_err_response(e),
+    let meta = if let Some(enc_ctx) = resolved_enc_ctx {
+        let Some(enc_svc) = state.encryption.as_ref() else {
+            return s3_error_response(S3Error::new(
+                S3ErrorCode::InternalError,
+                "Encryption requested but the encryption service is disabled",
+            ));
+        };
+        let prepared = match state.storage.allocate_prepared_tmp_path() {
+            Ok(path) => path,
+            Err(e) => return storage_err_response(e),
+        };
+        let outcome = match enc_svc
+            .encrypt_stream_to_file(boxed, &prepared, &enc_ctx)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&prepared).await;
+                return encryption_failure_response(err);
+            }
+        };
+        let enc_size = match tokio::fs::metadata(&prepared).await {
+            Ok(m) => m.len(),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&prepared).await;
+                return storage_err_response(myfsio_storage::error::StorageError::Io(e));
+            }
+        };
+        for (k, v) in outcome.metadata.to_metadata_map() {
+            metadata.insert(k, v);
+        }
+        if let Some(ref ck) = enc_ctx.customer_key {
+            metadata.insert(SSE_C_KEY_MD5_META.to_string(), sse_c_key_md5(ck));
+        }
+        let commit_options = myfsio_storage::traits::PutCommitOptions {
+            bypass_governance,
+            ..Default::default()
+        };
+        match state
+            .storage
+            .put_object_prepared(
+                bucket,
+                &object_key,
+                &prepared,
+                enc_size,
+                outcome.plaintext_md5_hex.clone(),
+                Some(metadata),
+                commit_options,
+            )
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return storage_err_response(e),
+        }
+    } else {
+        match state
+            .storage
+            .put_object(bucket, &object_key, boxed, Some(metadata))
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return storage_err_response(e),
+        }
     };
 
     let Some(etag) = meta.etag.as_deref() else {
@@ -446,88 +602,141 @@ pub(super) async fn post_object_form_handler(
     (status, hdrs, xml).into_response()
 }
 
+pub(super) enum PostPolicyError {
+    Invalid(String),
+    Denied(String),
+}
+
+fn check_post_policy_condition(
+    bucket: &str,
+    object_key: &str,
+    form: &HashMap<String, String>,
+    op: &str,
+    field: &str,
+    expected: &str,
+) -> Result<(), PostPolicyError> {
+    let field = field.to_ascii_lowercase();
+    let actual = match field.as_str() {
+        "bucket" => bucket,
+        "key" => object_key,
+        other => form.get(other).map(String::as_str).unwrap_or(""),
+    };
+    let ok = match op {
+        "eq" => actual == expected,
+        "starts-with" => actual.starts_with(expected),
+        other => {
+            return Err(PostPolicyError::Invalid(format!(
+                "Unknown condition operator {}",
+                other
+            )))
+        }
+    };
+    if ok {
+        Ok(())
+    } else if op == "eq" {
+        Err(PostPolicyError::Denied(format!(
+            "Field {} must equal {}",
+            field, expected
+        )))
+    } else {
+        Err(PostPolicyError::Denied(format!(
+            "Field {} must start with {}",
+            field, expected
+        )))
+    }
+}
+
 pub(super) fn validate_post_policy_conditions(
     bucket: &str,
     object_key: &str,
     conditions: &[serde_json::Value],
     form: &HashMap<String, String>,
-) -> Result<Option<(u64, u64)>, String> {
+) -> Result<Option<(u64, u64)>, PostPolicyError> {
     let mut length_range: Option<(u64, u64)> = None;
+    let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
     for cond in conditions {
         if let Some(obj) = cond.as_object() {
+            if obj.len() != 1 {
+                return Err(PostPolicyError::Invalid(
+                    "Each exact-match condition must have a single field".to_string(),
+                ));
+            }
             for (k, v) in obj {
-                let expected = v.as_str().unwrap_or("");
-                match k.as_str() {
-                    "bucket" => {
-                        if bucket != expected {
-                            return Err(format!("Bucket must be {}", expected));
-                        }
-                    }
-                    "key" => {
-                        if object_key != expected {
-                            return Err(format!("Key must be {}", expected));
-                        }
-                    }
-                    other => {
-                        let actual = form
-                            .iter()
-                            .find(|(fk, _)| fk.eq_ignore_ascii_case(other))
-                            .map(|(_, fv)| fv.as_str())
-                            .unwrap_or("");
-                        if actual != expected {
-                            return Err(format!("Field {} must be {}", other, expected));
-                        }
-                    }
-                }
+                let Some(expected) = v.as_str() else {
+                    return Err(PostPolicyError::Invalid(format!(
+                        "Condition value for {} must be a string",
+                        k
+                    )));
+                };
+                check_post_policy_condition(bucket, object_key, form, "eq", k, expected)?;
+                covered.insert(k.to_ascii_lowercase());
             }
         } else if let Some(arr) = cond.as_array() {
-            if arr.len() < 2 {
-                continue;
-            }
-            let op = arr[0].as_str().unwrap_or("").to_ascii_lowercase();
-            if op == "starts-with" && arr.len() == 3 {
-                let field = arr[1].as_str().unwrap_or("").trim_start_matches('$');
-                let prefix = arr[2].as_str().unwrap_or("");
-                if field == "key" {
-                    if !object_key.starts_with(prefix) {
-                        return Err(format!("Key must start with {}", prefix));
-                    }
-                } else {
-                    let actual = form
-                        .iter()
-                        .find(|(fk, _)| fk.eq_ignore_ascii_case(field))
-                        .map(|(_, fv)| fv.as_str())
-                        .unwrap_or("");
-                    if !actual.starts_with(prefix) {
-                        return Err(format!("Field {} must start with {}", field, prefix));
-                    }
+            let op = arr
+                .first()
+                .and_then(|v| v.as_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if op == "content-length-range" {
+                let (3, Some(min), Some(max)) = (
+                    arr.len(),
+                    arr.get(1).and_then(|v| v.as_u64()),
+                    arr.get(2).and_then(|v| v.as_u64()),
+                ) else {
+                    return Err(PostPolicyError::Invalid(
+                        "content-length-range needs two non-negative integers".to_string(),
+                    ));
+                };
+                if min > max {
+                    return Err(PostPolicyError::Invalid(
+                        "Invalid content-length-range condition".to_string(),
+                    ));
                 }
-            } else if op == "eq" && arr.len() == 3 {
-                let field = arr[1].as_str().unwrap_or("").trim_start_matches('$');
-                let expected = arr[2].as_str().unwrap_or("");
-                if field == "key" {
-                    if object_key != expected {
-                        return Err(format!("Key must equal {}", expected));
-                    }
-                } else {
-                    let actual = form
-                        .iter()
-                        .find(|(fk, _)| fk.eq_ignore_ascii_case(field))
-                        .map(|(_, fv)| fv.as_str())
-                        .unwrap_or("");
-                    if actual != expected {
-                        return Err(format!("Field {} must equal {}", field, expected));
-                    }
-                }
-            } else if op == "content-length-range" && arr.len() == 3 {
-                let min = arr[1].as_i64().unwrap_or(0).max(0) as u64;
-                let max = arr[2].as_i64().unwrap_or(0).max(0) as u64;
                 length_range = Some(match length_range {
                     Some((prev_min, prev_max)) => (prev_min.max(min), prev_max.min(max)),
                     None => (min, max),
                 });
+                continue;
             }
+            let (3, Some(field), Some(expected)) = (
+                arr.len(),
+                arr.get(1).and_then(|v| v.as_str()),
+                arr.get(2).and_then(|v| v.as_str()),
+            ) else {
+                return Err(PostPolicyError::Invalid(
+                    "Malformed policy condition".to_string(),
+                ));
+            };
+            let Some(field) = field.strip_prefix('$') else {
+                return Err(PostPolicyError::Invalid(format!(
+                    "Condition field {} must start with $",
+                    field
+                )));
+            };
+            check_post_policy_condition(bucket, object_key, form, &op, field, expected)?;
+            covered.insert(field.to_ascii_lowercase());
+        } else {
+            return Err(PostPolicyError::Invalid(
+                "Malformed policy condition".to_string(),
+            ));
         }
+    }
+    for name in form.keys() {
+        if POST_FORM_UNCOVERED_FIELDS.contains(&name.as_str())
+            || name.starts_with("x-ignore-")
+            || covered.contains(name)
+        {
+            continue;
+        }
+        return Err(PostPolicyError::Denied(format!(
+            "Invalid according to Policy: Extra input fields: {}",
+            name
+        )));
+    }
+    if form.get("bucket").is_some_and(|value| value != bucket) {
+        return Err(PostPolicyError::Denied(
+            "Form bucket field does not match the request bucket".to_string(),
+        ));
     }
     Ok(length_range)
 }
