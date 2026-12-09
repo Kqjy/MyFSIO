@@ -1621,6 +1621,8 @@ impl crate::traits::StorageEngine for FsStorageBackend {
     async fn set_bucket_config(&self, bucket: &str, config: &BucketConfig) -> StorageResult<()> {
         run_blocking(|| {
             self.require_bucket(bucket)?;
+            let lock = self.bucket_config_lock(bucket);
+            let _guard = lock.lock();
             self.write_bucket_config_sync(bucket, config)
                 .map_err(StorageError::Io)
         })

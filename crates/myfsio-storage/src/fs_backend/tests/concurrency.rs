@@ -759,3 +759,39 @@ async fn test_concurrent_put_get_atomicity() {
         m, r
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_set_bucket_config_keeps_config_readable() {
+    let (_dir, backend) = create_test_backend();
+    let backend = std::sync::Arc::new(backend);
+    backend.create_bucket("cfg-race").await.unwrap();
+
+    let mut handles = Vec::new();
+    for worker in 0..16 {
+        let backend = backend.clone();
+        handles.push(tokio::spawn(async move {
+            for round in 0..25 {
+                let mut config = backend.get_bucket_config("cfg-race").await.unwrap();
+                config.versioning_enabled = (worker + round) % 2 == 0;
+                backend
+                    .set_bucket_config("cfg-race", &config)
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    backend.bucket_config_cache.clear();
+    let config = backend.get_bucket_config("cfg-race").await.unwrap();
+    assert!(!config.unreadable);
+    let config_dir = backend.bucket_config_path("cfg-race");
+    let leftovers: Vec<_> = std::fs::read_dir(config_dir.parent().unwrap())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+}

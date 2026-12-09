@@ -388,6 +388,7 @@ pub struct FsStorageBackend {
     meta_index_locks: DashMap<String, Arc<Mutex<()>>>,
     directory_publish_stripes: Box<[RwLock<()>]>,
     bucket_config_locks: DashMap<String, Arc<Mutex<()>>>,
+    legacy_bucket_policies_lock: Mutex<()>,
     quota_locks: DashMap<String, Arc<Mutex<()>>>,
     object_lock_stripes: Box<[RwLock<()>]>,
     stats_cache: DashMap<String, (BucketStats, Instant)>,
@@ -474,6 +475,7 @@ impl FsStorageBackend {
             )),
             meta_index_locks: DashMap::new(),
             bucket_config_locks: DashMap::new(),
+            legacy_bucket_policies_lock: Mutex::new(()),
             quota_locks: DashMap::new(),
             object_lock_stripes,
             directory_publish_stripes,
@@ -857,7 +859,9 @@ impl FsStorageBackend {
         if let Some(parent) = path.parent() {
             Self::create_publish_dir_sync(parent)?;
         }
-        let tmp_path = path.with_extension("tmp");
+        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(format!(".{}.tmp", Uuid::new_v4().simple()));
+        let tmp_path = path.with_file_name(tmp_name);
         let result = (|| {
             let file = std::fs::File::create(&tmp_path)?;
             let mut writer = std::io::BufWriter::new(file);

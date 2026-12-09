@@ -73,6 +73,7 @@ impl FsStorageBackend {
         &self,
         bucket_name: &str,
     ) -> std::io::Result<()> {
+        let _guard = self.legacy_bucket_policies_lock.lock();
         let path = self.legacy_bucket_policies_path();
         if !path.exists() {
             return Ok(());
@@ -129,6 +130,13 @@ impl FsStorageBackend {
         Ok(())
     }
 
+    pub(super) fn bucket_config_lock(&self, bucket_name: &str) -> Arc<Mutex<()>> {
+        self.bucket_config_locks
+            .entry(bucket_name.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
     pub async fn mutate_bucket_config<F>(
         &self,
         bucket_name: &str,
@@ -139,11 +147,7 @@ impl FsStorageBackend {
     {
         run_blocking(move || {
             self.require_bucket(bucket_name)?;
-            let lock = self
-                .bucket_config_locks
-                .entry(bucket_name.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone();
+            let lock = self.bucket_config_lock(bucket_name);
             let _guard = lock.lock();
             let mut config = self.read_bucket_config_sync(bucket_name);
             if config.unreadable {
