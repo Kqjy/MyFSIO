@@ -165,6 +165,19 @@ fn constant_time_compare_inner(a: &[u8], b: &[u8]) -> bool {
     result == 0
 }
 
+pub fn canonical_query_string(query_params: &[(String, String)]) -> String {
+    let mut encoded: Vec<(String, String)> = query_params
+        .iter()
+        .map(|(k, v)| (aws_uri_encode(k), aws_uri_encode(v)))
+        .collect();
+    encoded.sort();
+    encoded
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, v))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 pub fn verify_sigv4_signature(
     method: &str,
     canonical_uri: &str,
@@ -179,14 +192,7 @@ pub fn verify_sigv4_signature(
     secret_key: &str,
     provided_signature: &str,
 ) -> bool {
-    let mut sorted_params = query_params.to_vec();
-    sorted_params.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    let canonical_query_string = sorted_params
-        .iter()
-        .map(|(k, v)| format!("{}={}", aws_uri_encode(k), aws_uri_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
+    let canonical_query_string = canonical_query_string(query_params);
 
     let mut canonical_headers = String::new();
     for (name, value) in header_values {
@@ -349,6 +355,15 @@ mod tests {
         assert_eq!(aws_uri_encode("hello world"), "hello%20world");
         assert_eq!(aws_uri_encode("test-file_name.txt"), "test-file_name.txt");
         assert_eq!(aws_uri_encode("a/b"), "a%2Fb");
+    }
+
+    #[test]
+    fn canonical_query_sorts_after_encoding() {
+        let params = vec![
+            ("a/b".to_string(), "1".to_string()),
+            ("a-b".to_string(), "2".to_string()),
+        ];
+        assert_eq!(canonical_query_string(&params), "a%2Fb=1&a-b=2");
     }
 
     #[test]

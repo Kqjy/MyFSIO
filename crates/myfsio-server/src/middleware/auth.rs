@@ -1814,6 +1814,80 @@ fn try_auth(state: &AppState, req: &Request) -> AuthResult {
     AuthResult::NoAuth
 }
 
+fn validate_credential_scope(
+    date_stamp: &str,
+    service: &str,
+    terminator: &str,
+    amz_date: &str,
+) -> Option<S3Error> {
+    if amz_date.get(..8) != Some(date_stamp) {
+        return Some(S3Error::new(
+            S3ErrorCode::SignatureDoesNotMatch,
+            "Credential date does not match request date",
+        ));
+    }
+    if service != "s3" {
+        return Some(S3Error::new(
+            S3ErrorCode::SignatureDoesNotMatch,
+            "Credential service must be s3",
+        ));
+    }
+    if terminator != "aws4_request" {
+        return Some(S3Error::new(
+            S3ErrorCode::SignatureDoesNotMatch,
+            "Credential must end with aws4_request",
+        ));
+    }
+    None
+}
+
+fn is_streaming_payload_marker(payload_hash: &str) -> bool {
+    matches!(
+        payload_hash,
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+            | "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
+            | "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+    )
+}
+
+fn accepts_streaming_payload(method: &str, path: &str, query_params: &[(String, String)]) -> bool {
+    if method != "PUT" || path.starts_with("/myfsio/") {
+        return false;
+    }
+    let has_key = path
+        .trim_start_matches('/')
+        .split_once('/')
+        .is_some_and(|(bucket, key)| !bucket.is_empty() && !key.is_empty());
+    has_key
+        && query_params
+            .iter()
+            .all(|(k, _)| k == "partNumber" || k == "uploadId")
+}
+
+fn validate_payload_hash(
+    payload_hash: &str,
+    method: &str,
+    path: &str,
+    query_params: &[(String, String)],
+) -> Option<S3Error> {
+    if payload_hash == "UNSIGNED-PAYLOAD" || is_hex_sha256(payload_hash) {
+        return None;
+    }
+    if is_streaming_payload_marker(payload_hash) {
+        if accepts_streaming_payload(method, path, query_params) {
+            return None;
+        }
+        return Some(S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            "Streaming payloads are only supported for PutObject and UploadPart",
+        ));
+    }
+    Some(S3Error::new(
+        S3ErrorCode::InvalidArgument,
+        "Invalid x-amz-content-sha256 value",
+    ))
+}
+
 fn verify_sigv4_header(state: &AppState, req: &Request, auth_str: &str) -> AuthResult {
     let parts: Vec<&str> = auth_str
         .strip_prefix("AWS4-HMAC-SHA256 ")
@@ -1882,6 +1956,10 @@ fn verify_sigv4_header(state: &AppState, req: &Request, auth_str: &str) -> AuthR
         return AuthResult::Denied(err);
     }
 
+    if let Some(err) = validate_credential_scope(date_stamp, service, cred_parts[4], amz_date) {
+        return AuthResult::Denied(err);
+    }
+
     let secret_key = match state.iam.get_secret_key(access_key) {
         Some(sk) => sk,
         None => {
@@ -1899,6 +1977,10 @@ fn verify_sigv4_header(state: &AppState, req: &Request, auth_str: &str) -> AuthR
         .get("x-amz-content-sha256")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("UNSIGNED-PAYLOAD");
+
+    if let Some(err) = validate_payload_hash(payload_hash, method, canonical_uri, &query_params) {
+        return AuthResult::Denied(err);
+    }
 
     let signed_headers: Vec<&str> = signed_headers_str.split(';').collect();
     let signed_lc: Vec<String> = signed_headers
@@ -1967,7 +2049,7 @@ fn verify_sigv4_header(state: &AppState, req: &Request, auth_str: &str) -> AuthR
             {
                 return AuthResult::Denied(err);
             }
-            let payload_variant = match payload_hash.to_ascii_uppercase().as_str() {
+            let payload_variant = match payload_hash {
                 "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" => {
                     Some(StreamingPayloadVariant::SignedPayload)
                 }
@@ -2051,6 +2133,10 @@ fn verify_sigv4_query(state: &AppState, req: &Request) -> AuthResult {
     let date_stamp = cred_parts[1];
     let region = cred_parts[2];
     let service = cred_parts[3];
+
+    if let Some(err) = validate_credential_scope(date_stamp, service, cred_parts[4], amz_date) {
+        return AuthResult::Denied(err);
+    }
 
     let expires: u64 = match expires_str.parse() {
         Ok(e) => e,
@@ -2309,9 +2395,59 @@ fn error_response(err: S3Error, resource: &str) -> Response {
 mod tests {
     use super::{
         action_grant_matches, classify_endpoint, metrics_source, policy_action_matches,
-        resolve_object_action, resource_matches, wildcard_match, wildcard_match_case_sensitive,
+        resolve_object_action, resource_matches, validate_credential_scope, validate_payload_hash,
+        wildcard_match, wildcard_match_case_sensitive,
     };
     use axum::http::Method;
+
+    fn q(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn payload_hash_rejects_arbitrary_tokens() {
+        assert!(validate_payload_hash("UNSIGNED-PAYLOAD", "PUT", "/b", &[]).is_none());
+        let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert!(validate_payload_hash(hex, "PUT", "/b", &[]).is_none());
+        assert!(validate_payload_hash("whatever", "PUT", "/b/k", &[]).is_some());
+        assert!(validate_payload_hash("unsigned-payload", "PUT", "/b/k", &[]).is_some());
+    }
+
+    #[test]
+    fn streaming_payload_only_on_object_uploads() {
+        let s = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+        assert!(validate_payload_hash(s, "PUT", "/b/k", &[]).is_none());
+        assert!(validate_payload_hash(
+            s,
+            "PUT",
+            "/b/k",
+            &q(&[("partNumber", "1"), ("uploadId", "x")])
+        )
+        .is_none());
+        assert!(validate_payload_hash(s, "PUT", "/b/k", &q(&[("tagging", "")])).is_some());
+        assert!(validate_payload_hash(s, "PUT", "/b", &q(&[("policy", "")])).is_some());
+        assert!(validate_payload_hash(s, "POST", "/b", &q(&[("delete", "")])).is_some());
+        assert!(validate_payload_hash(s, "PUT", "/myfsio/admin/x", &[]).is_some());
+        assert!(validate_payload_hash(
+            "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            "POST",
+            "/b/k",
+            &q(&[("uploadId", "x")])
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn credential_scope_is_enforced() {
+        let d = "20261210T120000Z";
+        assert!(validate_credential_scope("20261210", "s3", "aws4_request", d).is_none());
+        assert!(validate_credential_scope("20261209", "s3", "aws4_request", d).is_some());
+        assert!(validate_credential_scope("20261210", "iam", "aws4_request", d).is_some());
+        assert!(validate_credential_scope("20261210", "s3", "aws4_other", d).is_some());
+    }
 
     #[test]
     fn metrics_classify_internal_paths_apart_from_s3_traffic() {
