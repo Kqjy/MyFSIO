@@ -305,11 +305,32 @@ pub(super) async fn initiate_multipart_handler(
     state: &AppState,
     bucket: &str,
     key: &str,
+    owner_id: &str,
     headers: &HeaderMap,
 ) -> Response {
     let mut metadata: HashMap<String, String> = HashMap::new();
+    metadata.insert(
+        "__content_type__".to_string(),
+        guessed_content_type(
+            key,
+            headers.get("content-type").and_then(|v| v.to_str().ok()),
+        ),
+    );
     if let Err(resp) = insert_standard_object_metadata(headers, &mut metadata) {
         return resp;
+    }
+    if let Err(resp) = apply_object_acl(headers, &mut metadata, owner_id) {
+        return resp;
+    }
+    for (name, value) in headers.iter() {
+        if let Some(meta_key) = name.as_str().strip_prefix("x-amz-meta-") {
+            if myfsio_storage::validation::is_reserved_user_metadata_key(meta_key) {
+                continue;
+            }
+            if let Ok(val) = value.to_str() {
+                metadata.insert(meta_key.to_string(), val.to_string());
+            }
+        }
     }
     if let Err(resp) = validate_sse_request(state, headers) {
         return resp;
@@ -379,12 +400,11 @@ pub(super) async fn initiate_multipart_handler(
         }
         metadata.insert("__pending_tagging__".to_string(), value.to_string());
     }
-    let initial = if metadata.is_empty() {
-        None
-    } else {
-        Some(metadata)
-    };
-    match state.storage.initiate_multipart(bucket, key, initial).await {
+    match state
+        .storage
+        .initiate_multipart(bucket, key, Some(metadata))
+        .await
+    {
         Ok(upload_id) => {
             let xml = myfsio_xml::response::initiate_multipart_upload_xml(bucket, key, &upload_id);
             let mut headers = HeaderMap::new();
@@ -457,9 +477,37 @@ pub(super) fn apply_pending_mpu_sse_headers(
     }
 }
 
+pub(super) async fn ensure_upload_belongs_to_key(
+    state: &AppState,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+) -> Result<(), Response> {
+    let manifest_key = match state.storage.list_multipart_uploads(bucket).await {
+        Ok(uploads) => uploads
+            .into_iter()
+            .find(|u| u.upload_id == upload_id)
+            .map(|u| u.key),
+        Err(e) => return Err(storage_err_response(e)),
+    };
+    match manifest_key {
+        None => Err(s3_error_response(S3Error::new(
+            S3ErrorCode::NoSuchUpload,
+            format!("Upload '{}' not found", upload_id),
+        ))),
+        Some(k) if k != key => Err(s3_error_response(S3Error::new(
+            S3ErrorCode::NoSuchUpload,
+            "The upload id does not belong to the requested object key",
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn upload_part_handler_with_chunking(
     state: &AppState,
     bucket: &str,
+    key: &str,
     upload_id: &str,
     part_number: u32,
     headers: &HeaderMap,
@@ -467,6 +515,9 @@ pub(super) async fn upload_part_handler_with_chunking(
     aws_chunked: bool,
     streaming_sigv4: Option<crate::middleware::StreamingSigV4Context>,
 ) -> Response {
+    if let Err(response) = ensure_upload_belongs_to_key(state, bucket, key, upload_id).await {
+        return response;
+    }
     let pending = match state
         .storage
         .get_multipart_metadata(bucket, upload_id)
@@ -851,15 +902,21 @@ pub(super) async fn drain_stream_to_file(
     Ok(copied)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn upload_part_copy_handler(
     state: &AppState,
     dst_bucket: &str,
+    dst_key: &str,
     upload_id: &str,
     part_number: u32,
     copy_source: &str,
     range_header: Option<&str>,
     headers: &HeaderMap,
 ) -> Response {
+    if let Err(response) = ensure_upload_belongs_to_key(state, dst_bucket, dst_key, upload_id).await
+    {
+        return response;
+    }
     let pending = match state
         .storage
         .get_multipart_metadata(dst_bucket, upload_id)
@@ -1269,27 +1326,8 @@ pub(super) async fn complete_multipart_handler(
     headers: &HeaderMap,
     body: Body,
 ) -> Response {
-    let manifest_key = match state.storage.list_multipart_uploads(bucket).await {
-        Ok(uploads) => uploads
-            .into_iter()
-            .find(|u| u.upload_id == upload_id)
-            .map(|u| u.key),
-        Err(e) => return storage_err_response(e),
-    };
-    let manifest_key = match manifest_key {
-        Some(k) => k,
-        None => {
-            return s3_error_response(S3Error::new(
-                S3ErrorCode::NoSuchUpload,
-                format!("Upload '{}' not found", upload_id),
-            ));
-        }
-    };
-    if manifest_key != key {
-        return s3_error_response(S3Error::new(
-            S3ErrorCode::NoSuchUpload,
-            "The upload id does not belong to the requested object key",
-        ));
+    if let Err(response) = ensure_upload_belongs_to_key(state, bucket, key, upload_id).await {
+        return response;
     }
 
     let bypass_governance =
@@ -1385,7 +1423,7 @@ pub(super) async fn complete_multipart_handler(
         };
         let client_etag = p.etag.trim().trim_matches('"').to_ascii_lowercase();
         let stored_etag = stored.0.trim().trim_matches('"').to_ascii_lowercase();
-        if !client_etag.is_empty() && client_etag != stored_etag {
+        if client_etag.is_empty() || client_etag != stored_etag {
             return s3_error_response(S3Error::new(
                 S3ErrorCode::InvalidPart,
                 format!("ETag mismatch for part {}", p.part_number),
@@ -1702,8 +1740,12 @@ pub(super) async fn apply_pending_multipart_tagging(state: &AppState, bucket: &s
 pub(super) async fn abort_multipart_handler(
     state: &AppState,
     bucket: &str,
+    key: &str,
     upload_id: &str,
 ) -> Response {
+    if let Err(response) = ensure_upload_belongs_to_key(state, bucket, key, upload_id).await {
+        return response;
+    }
     match state.storage.abort_multipart(bucket, upload_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => storage_err_response(e),
@@ -1784,6 +1826,9 @@ pub(super) async fn list_parts_handler(
             S3ErrorCode::InvalidArgument,
             "max-parts must be at least 1",
         ));
+    }
+    if let Err(response) = ensure_upload_belongs_to_key(state, bucket, key, upload_id).await {
+        return response;
     }
     let max_parts = query.max_parts.unwrap_or(1000).clamp(1, 1000);
     let part_number_marker = query.part_number_marker.unwrap_or(0);

@@ -107,6 +107,7 @@ pub async fn put_object(
                 return upload_part_copy_handler(
                     &state,
                     &bucket,
+                    &key,
                     upload_id,
                     part_number,
                     copy_source,
@@ -118,6 +119,7 @@ pub async fn put_object(
             return upload_part_handler_with_chunking(
                 &state,
                 &bucket,
+                &key,
                 upload_id,
                 part_number,
                 &headers,
@@ -641,7 +643,10 @@ pub async fn post_object(
     let peer_marker = peer.as_ref().map(|e| &e.0);
     let principal_ref = principal.as_ref().map(|e| &e.0);
     if query.uploads.is_some() {
-        return initiate_multipart_handler(&state, &bucket, &key, &headers).await;
+        let owner_id = principal_ref
+            .map(|p| p.user_id.clone())
+            .unwrap_or_else(|| "myfsio".to_string());
+        return initiate_multipart_handler(&state, &bucket, &key, &owner_id, &headers).await;
     }
 
     if let Some(ref upload_id) = query.upload_id {
@@ -707,7 +712,7 @@ pub async fn delete_object(
     }
 
     if let Some(ref upload_id) = query.upload_id {
-        return abort_multipart_handler(&state, &bucket, upload_id).await;
+        return abort_multipart_handler(&state, &bucket, &key, upload_id).await;
     }
 
     let bypass_governance =

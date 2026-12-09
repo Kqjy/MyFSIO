@@ -20256,3 +20256,200 @@ async fn test_sigv4_query_sorted_after_encoding() {
     assert_ne!(status, StatusCode::FORBIDDEN, "{}", body);
     assert!(body.contains("subresource"), "{}", body);
 }
+
+fn raw_signed(method: Method, uri: &str) -> axum::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("x-access-key", TEST_ACCESS_KEY)
+        .header("x-secret-key", TEST_SECRET_KEY)
+}
+
+#[tokio::test]
+async fn test_multipart_upload_id_rejected_for_other_key() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/mp-cross", Body::empty()))
+        .await
+        .unwrap();
+    app.clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/mp-cross/src.bin",
+            Body::from("source"),
+        ))
+        .await
+        .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::POST,
+            "/mp-cross/admin/release.bin?uploads",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let upload_id = extract_upload_id(&String::from_utf8(body_bytes(resp).await).unwrap());
+
+    let attempts = vec![
+        raw_signed(
+            Method::PUT,
+            &format!("/mp-cross/public/x?uploadId={}&partNumber=1", upload_id),
+        )
+        .body(Body::from(vec![b'A'; 16]))
+        .unwrap(),
+        raw_signed(
+            Method::PUT,
+            &format!("/mp-cross/public/x?uploadId={}&partNumber=1", upload_id),
+        )
+        .header("x-amz-copy-source", "/mp-cross/src.bin")
+        .body(Body::empty())
+        .unwrap(),
+        raw_signed(
+            Method::GET,
+            &format!("/mp-cross/public/x?uploadId={}", upload_id),
+        )
+        .body(Body::empty())
+        .unwrap(),
+        raw_signed(
+            Method::DELETE,
+            &format!("/mp-cross/public/x?uploadId={}", upload_id),
+        )
+        .body(Body::empty())
+        .unwrap(),
+    ];
+    for req in attempts {
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = String::from_utf8(body_bytes(resp).await).unwrap();
+        assert!(body.contains("<Code>NoSuchUpload</Code>"), "{body}");
+    }
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::GET,
+            &format!("/mp-cross/admin/release.bin?uploadId={}", upload_id),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(body_bytes(resp).await).unwrap();
+    assert!(!body.contains("<Part>"), "{body}");
+}
+
+async fn multipart_upload_single_part(
+    app: &axum::Router,
+    path: &str,
+    initiate: axum::http::request::Builder,
+    complete_etag: Option<&str>,
+) -> axum::response::Response {
+    let resp = app
+        .clone()
+        .oneshot(initiate.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let upload_id = extract_upload_id(&String::from_utf8(body_bytes(resp).await).unwrap());
+    let resp = app
+        .clone()
+        .oneshot(
+            raw_signed(
+                Method::PUT,
+                &format!("{}?uploadId={}&partNumber=1", path, upload_id),
+            )
+            .body(Body::from(vec![b'Z'; 32]))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let etag = resp
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
+        complete_etag.unwrap_or(&etag)
+    );
+    app.clone()
+        .oneshot(signed_request(
+            Method::POST,
+            &format!("{}?uploadId={}", path, upload_id),
+            Body::from(xml),
+        ))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_multipart_persists_content_type_metadata_and_acl() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/mp-meta", Body::empty()))
+        .await
+        .unwrap();
+    let resp = multipart_upload_single_part(
+        &app,
+        "/mp-meta/doc.bin",
+        raw_signed(Method::POST, "/mp-meta/doc.bin?uploads")
+            .header("content-type", "application/x-custom")
+            .header("x-amz-meta-project", "apollo")
+            .header("x-amz-acl", "public-read"),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::HEAD,
+            "/mp-meta/doc.bin",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "application/x-custom"
+    );
+    assert_eq!(resp.headers().get("x-amz-meta-project").unwrap(), "apollo");
+
+    let resp = app
+        .oneshot(signed_request(
+            Method::GET,
+            "/mp-meta/doc.bin?acl",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(body_bytes(resp).await).unwrap();
+    assert!(body.contains("AllUsers"), "{body}");
+    assert!(body.contains("READ"), "{body}");
+}
+
+#[tokio::test]
+async fn test_complete_multipart_rejects_empty_etag() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/mp-etag", Body::empty()))
+        .await
+        .unwrap();
+    let resp = multipart_upload_single_part(
+        &app,
+        "/mp-etag/a.bin",
+        raw_signed(Method::POST, "/mp-etag/a.bin?uploads"),
+        Some("\"\""),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = String::from_utf8(body_bytes(resp).await).unwrap();
+    assert!(body.contains("<Code>InvalidPart</Code>"), "{body}");
+}
