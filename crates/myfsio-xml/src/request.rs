@@ -163,11 +163,10 @@ pub fn parse_delete_objects(xml: &str) -> Result<DeleteObjectsRequest, String> {
             Ok(Event::End(ref e)) => {
                 let name = e.name().as_ref().to_string();
                 let trimmed = text.trim();
-                if name == current_tag && !trimmed.is_empty() {
+                if name == "Key" && in_object && name == current_tag && !text.is_empty() {
+                    current_key = Some(text.clone());
+                } else if name == current_tag && !trimmed.is_empty() {
                     match name.as_str() {
-                        "Key" if in_object => {
-                            current_key = Some(trimmed.to_string());
-                        }
                         "VersionId" if in_object => {
                             current_version_id = Some(trimmed.to_string());
                         }
@@ -305,6 +304,13 @@ mod tests {
         let r = parse_complete_multipart_upload(xml).unwrap();
         assert_eq!(r.parts.len(), 1);
         assert_eq!(r.parts[0].etag, "abc");
+    }
+
+    #[test]
+    fn test_parse_delete_objects_preserves_key_whitespace() {
+        let xml = "<Delete><Object><Key> spaced key </Key></Object></Delete>";
+        let parsed = parse_delete_objects(xml).unwrap();
+        assert_eq!(parsed.objects[0].key, " spaced key ");
     }
 
     #[test]
