@@ -19797,3 +19797,435 @@ async fn test_list_versions_and_v1_max_keys_zero_respect_encoding_type_url() {
         v1_zero_body
     );
 }
+
+struct SigV4Spec<'a> {
+    method: Method,
+    host: &'a str,
+    path: &'a str,
+    query: &'a [(&'a str, &'a str)],
+    payload_hash: &'a str,
+    scope_date: Option<&'a str>,
+    service: &'a str,
+    terminator: &'a str,
+    extra_headers: &'a [(&'a str, &'a str)],
+}
+
+impl<'a> SigV4Spec<'a> {
+    fn new(method: Method, path: &'a str, payload_hash: &'a str) -> Self {
+        Self {
+            method,
+            host: "localhost",
+            path,
+            query: &[],
+            payload_hash,
+            scope_date: None,
+            service: "s3",
+            terminator: "aws4_request",
+            extra_headers: &[],
+        }
+    }
+}
+
+fn encoded_query(pairs: &[(String, String)], sort: bool) -> String {
+    let mut encoded: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(k, v)| {
+            (
+                myfsio_auth::sigv4::aws_uri_encode(k),
+                myfsio_auth::sigv4::aws_uri_encode(v),
+            )
+        })
+        .collect();
+    if sort {
+        encoded.sort();
+    }
+    encoded
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, v))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn sigv4_streaming_body(
+    signing_key: &[u8],
+    timestamp: &str,
+    scope: &str,
+    seed: &str,
+    data: &[u8],
+) -> Vec<u8> {
+    let data_signature = streaming_chunk_signature(signing_key, timestamp, scope, seed, data);
+    let final_signature =
+        streaming_chunk_signature(signing_key, timestamp, scope, &data_signature, b"");
+    let mut encoded =
+        format!("{:x};chunk-signature={}\r\n", data.len(), data_signature).into_bytes();
+    encoded.extend_from_slice(data);
+    encoded
+        .extend_from_slice(format!("\r\n0;chunk-signature={}\r\n\r\n", final_signature).as_bytes());
+    encoded
+}
+
+fn sigv4_header_signed(spec: &SigV4Spec, body: &[u8]) -> Request<Body> {
+    let now = chrono::Utc::now();
+    let timestamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let scope_date = spec.scope_date.unwrap_or(&date_stamp);
+    let scope = format!(
+        "{}/us-east-1/{}/{}",
+        scope_date, spec.service, spec.terminator
+    );
+    let streaming = spec.payload_hash == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+    let mut headers: Vec<(String, String)> = vec![
+        ("host".into(), spec.host.into()),
+        ("x-amz-content-sha256".into(), spec.payload_hash.into()),
+        ("x-amz-date".into(), timestamp.clone()),
+    ];
+    if streaming {
+        headers.push((
+            "x-amz-decoded-content-length".into(),
+            body.len().to_string(),
+        ));
+    }
+    for (k, v) in spec.extra_headers {
+        headers.push((k.to_string(), v.to_string()));
+    }
+    headers.sort();
+    let signed_names = headers
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_headers: String = headers
+        .iter()
+        .map(|(k, v)| format!("{}:{}\n", k, v))
+        .collect();
+    let pairs: Vec<(String, String)> = spec
+        .query
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let canonical_request = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        spec.method,
+        spec.path,
+        encoded_query(&pairs, true),
+        canonical_headers,
+        signed_names,
+        spec.payload_hash
+    );
+    let signing_key = myfsio_auth::sigv4::derive_signing_key(
+        TEST_SECRET_KEY,
+        scope_date,
+        "us-east-1",
+        spec.service,
+    );
+    let string_to_sign =
+        myfsio_auth::sigv4::build_string_to_sign(&timestamp, &scope, &canonical_request);
+    let signature = myfsio_auth::sigv4::compute_signature(&signing_key, &string_to_sign);
+    let payload = if streaming {
+        sigv4_streaming_body(&signing_key, &timestamp, &scope, &signature, body)
+    } else {
+        body.to_vec()
+    };
+    let query = encoded_query(&pairs, false);
+    let uri = if query.is_empty() {
+        spec.path.to_string()
+    } else {
+        format!("{}?{}", spec.path, query)
+    };
+    let mut builder = Request::builder()
+        .method(spec.method.clone())
+        .uri(uri)
+        .header(
+            "authorization",
+            format!(
+                "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+                TEST_ACCESS_KEY, scope, signed_names, signature
+            ),
+        );
+    for (k, v) in &headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    if streaming {
+        builder = builder.header("content-encoding", "aws-chunked");
+    }
+    builder.body(Body::from(payload)).unwrap()
+}
+
+fn sigv4_presigned(spec: &SigV4Spec) -> Request<Body> {
+    let now = chrono::Utc::now();
+    let timestamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let scope_date = spec.scope_date.unwrap_or(&date_stamp);
+    let scope = format!(
+        "{}/us-east-1/{}/{}",
+        scope_date, spec.service, spec.terminator
+    );
+    let mut pairs: Vec<(String, String)> = vec![
+        ("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into()),
+        (
+            "X-Amz-Credential".into(),
+            format!("{}/{}", TEST_ACCESS_KEY, scope),
+        ),
+        ("X-Amz-Date".into(), timestamp.clone()),
+        ("X-Amz-Expires".into(), "3600".into()),
+        ("X-Amz-SignedHeaders".into(), "host".into()),
+    ];
+    for (k, v) in spec.query {
+        pairs.push((k.to_string(), v.to_string()));
+    }
+    let canonical_request = format!(
+        "{}\n{}\n{}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
+        spec.method,
+        spec.path,
+        encoded_query(&pairs, true),
+        spec.host
+    );
+    let signing_key = myfsio_auth::sigv4::derive_signing_key(
+        TEST_SECRET_KEY,
+        scope_date,
+        "us-east-1",
+        spec.service,
+    );
+    let string_to_sign =
+        myfsio_auth::sigv4::build_string_to_sign(&timestamp, &scope, &canonical_request);
+    pairs.push((
+        "X-Amz-Signature".into(),
+        myfsio_auth::sigv4::compute_signature(&signing_key, &string_to_sign),
+    ));
+    let mut builder = Request::builder()
+        .method(spec.method.clone())
+        .uri(format!("{}?{}", spec.path, encoded_query(&pairs, false)))
+        .header("host", spec.host);
+    if spec.payload_hash != "UNSIGNED-PAYLOAD" {
+        builder = builder.header("x-amz-content-sha256", spec.payload_hash);
+    }
+    for (k, v) in spec.extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+async fn sigv4_app_with_bucket(bucket: &str) -> (axum::Router, tempfile::TempDir) {
+    let (app, tmp) = test_app();
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            &format!("/{}", bucket),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    (app, tmp)
+}
+
+async fn status_and_body(app: &axum::Router, req: Request<Body>) -> (StatusCode, String) {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn test_sigv4_rejects_arbitrary_content_sha256_header_and_presigned() {
+    let (app, _tmp) = sigv4_app_with_bucket("sha-bkt").await;
+    let (status, body) = status_and_body(
+        &app,
+        sigv4_header_signed(
+            &SigV4Spec::new(Method::PUT, "/sha-bkt/k", "not-a-hash"),
+            b"x",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{}", body);
+    assert!(body.contains("x-amz-content-sha256"), "{}", body);
+
+    for hash in ["not-a-hash", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"] {
+        let (status, body) = status_and_body(
+            &app,
+            sigv4_presigned(&SigV4Spec::new(Method::PUT, "/sha-bkt/k", hash)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}: {}", hash, body);
+    }
+
+    let mut ok = SigV4Spec::new(Method::GET, "/sha-bkt", "UNSIGNED-PAYLOAD");
+    ok.query = &[("list-type", "2")];
+    let (status, body) = status_and_body(&app, sigv4_presigned(&ok)).await;
+    assert_eq!(status, StatusCode::OK, "{}", body);
+}
+
+#[tokio::test]
+async fn test_sigv4_rejects_non_utf8_content_sha256() {
+    let (app, _tmp) = sigv4_app_with_bucket("utf-bkt").await;
+    let mut req = sigv4_header_signed(
+        &SigV4Spec::new(Method::GET, "/utf-bkt", "UNSIGNED-PAYLOAD"),
+        b"",
+    );
+    req.headers_mut().insert(
+        "x-amz-content-sha256",
+        axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+    );
+    let (status, body) = status_and_body(&app, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{}", body);
+}
+
+#[tokio::test]
+async fn test_sigv4_streaming_rejected_outside_put_object_and_upload_part() {
+    let (app, _tmp) = sigv4_app_with_bucket("str-bkt").await;
+    let streaming = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+    let cases: Vec<(Method, &str, &[(&str, &str)], &[(&str, &str)])> = vec![
+        (Method::PUT, "/str-bkt", &[("policy", "")], &[]),
+        (Method::POST, "/str-bkt", &[("delete", "")], &[]),
+        (Method::PUT, "/str-bkt/k", &[("tagging", "")], &[]),
+        (Method::PUT, "/myfsio/admin/x", &[], &[]),
+        (Method::PUT, "//myfsio/admin/x", &[], &[]),
+        (Method::PUT, "/ui/x", &[], &[]),
+        (
+            Method::PUT,
+            "/str-bkt/k",
+            &[],
+            &[("x-amz-copy-source", "/str-bkt/src")],
+        ),
+    ];
+    for (method, path, query, extra) in cases {
+        let mut spec = SigV4Spec::new(method.clone(), path, streaming);
+        spec.query = query;
+        spec.extra_headers = extra;
+        let (status, body) = status_and_body(&app, sigv4_header_signed(&spec, b"{}")).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{} {}: {}",
+            method,
+            path,
+            body
+        );
+        assert!(
+            body.contains("Streaming payloads"),
+            "{} {}: {}",
+            method,
+            path,
+            body
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_sigv4_streaming_accepted_for_object_uploads() {
+    let (app, _tmp) = sigv4_app_with_bucket("ok-bkt").await;
+    let streaming = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+
+    let (status, body) = status_and_body(
+        &app,
+        sigv4_header_signed(
+            &SigV4Spec::new(Method::PUT, "/ok-bkt/path.txt", streaming),
+            b"path",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", body);
+
+    let mut xid = SigV4Spec::new(Method::PUT, "/ok-bkt/xid.txt", streaming);
+    xid.query = &[("x-id", "PutObject")];
+    let (status, body) = status_and_body(&app, sigv4_header_signed(&xid, b"xid")).await;
+    assert_eq!(status, StatusCode::OK, "{}", body);
+
+    let mut vh = SigV4Spec::new(Method::PUT, "/vh.txt", streaming);
+    vh.host = "ok-bkt.localhost";
+    let (status, body) = status_and_body(&app, sigv4_header_signed(&vh, b"vh")).await;
+    assert_eq!(status, StatusCode::OK, "{}", body);
+
+    let (_, body) = status_and_body(
+        &app,
+        signed_request(Method::POST, "/ok-bkt/mp.bin?uploads", Body::empty()),
+    )
+    .await;
+    let upload_id = body
+        .split("<UploadId>")
+        .nth(1)
+        .and_then(|s| s.split("</UploadId>").next())
+        .unwrap()
+        .to_string();
+    let mut part = SigV4Spec::new(Method::PUT, "/ok-bkt/mp.bin", streaming);
+    let query = [
+        ("partNumber", "1"),
+        ("uploadId", upload_id.as_str()),
+        ("x-id", "UploadPart"),
+    ];
+    part.query = &query;
+    let (status, body) = status_and_body(&app, sigv4_header_signed(&part, b"part")).await;
+    assert_eq!(status, StatusCode::OK, "{}", body);
+
+    for (key, expected) in [("path.txt", "path"), ("xid.txt", "xid"), ("vh.txt", "vh")] {
+        let (status, body) = status_and_body(
+            &app,
+            signed_request(Method::GET, &format!("/ok-bkt/{}", key), Body::empty()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected);
+    }
+}
+
+#[tokio::test]
+async fn test_sigv4_rejects_credential_scope_mismatch() {
+    let (app, _tmp) = sigv4_app_with_bucket("scope-bkt").await;
+    let hash = myfsio_auth::sigv4::sha256_hex(b"");
+    let mismatches: [(Option<&str>, &str, &str); 3] = [
+        (Some("20000101"), "s3", "aws4_request"),
+        (None, "iam", "aws4_request"),
+        (None, "s3", "aws5_request"),
+    ];
+    for (date, service, terminator) in mismatches {
+        let mut spec = SigV4Spec::new(Method::GET, "/scope-bkt", &hash);
+        spec.scope_date = date;
+        spec.service = service;
+        spec.terminator = terminator;
+        let (status, body) = status_and_body(&app, sigv4_header_signed(&spec, b"")).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "header {:?}: {}",
+            (date, service, terminator),
+            body
+        );
+        spec.payload_hash = "UNSIGNED-PAYLOAD";
+        let (status, body) = status_and_body(&app, sigv4_presigned(&spec)).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "presigned {:?}: {}",
+            (date, service, terminator),
+            body
+        );
+    }
+    let (status, body) = status_and_body(
+        &app,
+        sigv4_header_signed(&SigV4Spec::new(Method::GET, "/scope-bkt", &hash), b""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", body);
+}
+
+#[tokio::test]
+async fn test_sigv4_query_sorted_after_encoding() {
+    let (app, _tmp) = sigv4_app_with_bucket("sort-bkt").await;
+    let hash = myfsio_auth::sigv4::sha256_hex(b"");
+    let mut spec = SigV4Spec::new(Method::GET, "/sort-bkt", &hash);
+    spec.query = &[
+        ("list-type", "2"),
+        ("prefix", "a/b"),
+        ("a/b", "1"),
+        ("a-b", "2"),
+    ];
+    let (status, body) = status_and_body(&app, sigv4_header_signed(&spec, b"")).await;
+    assert_ne!(status, StatusCode::FORBIDDEN, "{}", body);
+    assert!(body.contains("subresource"), "{}", body);
+
+    spec.payload_hash = "UNSIGNED-PAYLOAD";
+    let (status, body) = status_and_body(&app, sigv4_presigned(&spec)).await;
+    assert_ne!(status, StatusCode::FORBIDDEN, "{}", body);
+    assert!(body.contains("subresource"), "{}", body);
+}

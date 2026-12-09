@@ -1851,17 +1851,19 @@ fn is_streaming_payload_marker(payload_hash: &str) -> bool {
 }
 
 fn accepts_streaming_payload(method: &str, path: &str, query_params: &[(String, String)]) -> bool {
-    if method != "PUT" || path.starts_with("/myfsio/") {
+    if method != "PUT" {
         return false;
     }
     let has_key = path
         .trim_start_matches('/')
         .split_once('/')
-        .is_some_and(|(bucket, key)| !bucket.is_empty() && !key.is_empty());
+        .is_some_and(|(bucket, key)| {
+            !bucket.is_empty() && bucket != "myfsio" && bucket != "ui" && !key.is_empty()
+        });
     has_key
         && query_params
             .iter()
-            .all(|(k, _)| k == "partNumber" || k == "uploadId")
+            .all(|(k, _)| k == "partNumber" || k == "uploadId" || k.eq_ignore_ascii_case("x-id"))
 }
 
 fn validate_payload_hash(
@@ -1886,6 +1888,49 @@ fn validate_payload_hash(
         S3ErrorCode::InvalidArgument,
         "Invalid x-amz-content-sha256 value",
     ))
+}
+
+fn validate_request_payload_hash(
+    req: &Request,
+    reject_signed_streaming: bool,
+) -> Result<String, S3Error> {
+    let invalid = || {
+        S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            "Invalid x-amz-content-sha256 value",
+        )
+    };
+    let payload_hash = match req.headers().get("x-amz-content-sha256") {
+        None => return Ok("UNSIGNED-PAYLOAD".to_string()),
+        Some(v) => v.to_str().map_err(|_| invalid())?,
+    };
+    if is_streaming_payload_marker(payload_hash) {
+        if reject_signed_streaming && payload_hash != "STREAMING-UNSIGNED-PAYLOAD-TRAILER" {
+            return Err(S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                "Signed streaming payloads are not supported with presigned URLs",
+            ));
+        }
+        if req.headers().contains_key("x-amz-copy-source") {
+            return Err(S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                "Streaming payloads are only supported for PutObject and UploadPart",
+            ));
+        }
+    }
+    let query_params: Vec<(String, String)> = parse_query_params(req.uri().query().unwrap_or(""))
+        .into_iter()
+        .filter(|(k, _)| !k.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("x-amz-")))
+        .collect();
+    if let Some(err) = validate_payload_hash(
+        payload_hash,
+        req.method().as_str(),
+        req.uri().path(),
+        &query_params,
+    ) {
+        return Err(err);
+    }
+    Ok(payload_hash.to_string())
 }
 
 fn verify_sigv4_header(state: &AppState, req: &Request, auth_str: &str) -> AuthResult {
@@ -1972,15 +2017,11 @@ fn verify_sigv4_header(state: &AppState, req: &Request, auth_str: &str) -> AuthR
 
     let query_params = parse_query_params(req.uri().query().unwrap_or(""));
 
-    let payload_hash = req
-        .headers()
-        .get("x-amz-content-sha256")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("UNSIGNED-PAYLOAD");
-
-    if let Some(err) = validate_payload_hash(payload_hash, method, canonical_uri, &query_params) {
-        return AuthResult::Denied(err);
-    }
+    let payload_hash = match validate_request_payload_hash(req, false) {
+        Ok(h) => h,
+        Err(err) => return AuthResult::Denied(err),
+    };
+    let payload_hash = payload_hash.as_str();
 
     let signed_headers: Vec<&str> = signed_headers_str.split(';').collect();
     let signed_lc: Vec<String> = signed_headers
@@ -2134,10 +2175,6 @@ fn verify_sigv4_query(state: &AppState, req: &Request) -> AuthResult {
     let region = cred_parts[2];
     let service = cred_parts[3];
 
-    if let Some(err) = validate_credential_scope(date_stamp, service, cred_parts[4], amz_date) {
-        return AuthResult::Denied(err);
-    }
-
     let expires: u64 = match expires_str.parse() {
         Ok(e) => e,
         Err(_) => {
@@ -2166,6 +2203,12 @@ fn verify_sigv4_query(state: &AppState, req: &Request) -> AuthResult {
             ));
         }
     };
+    if let Some(err) = validate_credential_scope(date_stamp, service, cred_parts[4], amz_date) {
+        return AuthResult::Denied(err);
+    }
+    if let Err(err) = validate_request_payload_hash(req, state.config.strict_streaming_sigv4) {
+        return AuthResult::Denied(err);
+    }
     {
         let request_utc = request_time.and_utc();
         let now = Utc::now();

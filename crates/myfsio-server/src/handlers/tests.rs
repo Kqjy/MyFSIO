@@ -221,7 +221,7 @@ async fn presigned_streaming_marker_without_context_respects_strict_mode() {
         .oneshot(presigned_streaming_request("/strict-stream/object.txt"))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     let (compat_state, _compat_tmp) = test_state_with_strict_streaming(false);
     compat_state
