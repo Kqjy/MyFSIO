@@ -18376,3 +18376,177 @@ async fn test_list_buckets_uses_request_context_for_conditions() {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{key}");
     }
 }
+
+fn escalation_iam() -> serde_json::Value {
+    let user = |id: &str, key: &str, policies: serde_json::Value| {
+        let secret = if key == TEST_ACCESS_KEY {
+            TEST_SECRET_KEY.to_string()
+        } else {
+            format!("{}-secret", key)
+        };
+        serde_json::json!({
+            "user_id": id,
+            "display_name": id,
+            "enabled": true,
+            "access_keys": [{"access_key": key, "secret_key": secret, "status": "active"}],
+            "policies": policies
+        })
+    };
+    serde_json::json!({
+        "version": 2,
+        "users": [
+            user("u-admin", TEST_ACCESS_KEY, serde_json::json!([{"bucket": "*", "actions": ["*"], "prefix": "*"}])),
+            user("u-bob", "BOB_KEY", serde_json::json!([])),
+            user("u-carol", "CAROL_KEY", serde_json::json!([{"bucket": "docs", "actions": ["read", "list"], "effect": "Deny"}])),
+            user("u-dave", "DAVE_KEY", serde_json::json!([{"bucket": "docs", "actions": ["*"], "prefix": "public/"}])),
+        ]
+    })
+}
+
+fn request_as(key: &str, method: Method, uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("x-access-key", key);
+    if key == TEST_ACCESS_KEY {
+        builder = builder.header("x-secret-key", TEST_SECRET_KEY);
+    } else {
+        builder = builder.header("x-secret-key", format!("{}-secret", key));
+    }
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+async fn status_as(
+    app: &axum::Router,
+    key: &str,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> StatusCode {
+    app.clone()
+        .oneshot(request_as(key, method, uri, headers))
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn read_acp_grant_cannot_write_bucket_acl() {
+    let (app, _tmp) = test_app_with_iam(escalation_iam());
+    assert_eq!(
+        status_as(&app, TEST_ACCESS_KEY, Method::PUT, "/docs", &[]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(
+            &app,
+            TEST_ACCESS_KEY,
+            Method::PUT,
+            "/docs?acl",
+            &[("x-amz-grant-read-acp", "id=\"BOB_KEY\"")]
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(&app, "BOB_KEY", Method::GET, "/docs?acl", &[]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(
+            &app,
+            "BOB_KEY",
+            Method::PUT,
+            "/docs?acl",
+            &[("x-amz-grant-full-control", "id=\"BOB_KEY\"")]
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn explicit_iam_deny_beats_bucket_acl() {
+    let (app, _tmp) = test_app_with_iam(escalation_iam());
+    assert_eq!(
+        status_as(&app, TEST_ACCESS_KEY, Method::PUT, "/docs", &[]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(&app, TEST_ACCESS_KEY, Method::PUT, "/docs/a.txt", &[]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(
+            &app,
+            TEST_ACCESS_KEY,
+            Method::PUT,
+            "/docs?acl",
+            &[("x-amz-acl", "authenticated-read")]
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(&app, "BOB_KEY", Method::GET, "/docs/a.txt", &[]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(&app, "CAROL_KEY", Method::GET, "/docs/a.txt", &[]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status_as(&app, "CAROL_KEY", Method::GET, "/docs", &[]).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn prefix_scoped_allow_cannot_manage_bucket() {
+    let (app, _tmp) = test_app_with_iam(escalation_iam());
+    assert_eq!(
+        status_as(&app, TEST_ACCESS_KEY, Method::PUT, "/docs", &[]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(&app, "DAVE_KEY", Method::PUT, "/docs/public/a.txt", &[]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(&app, "DAVE_KEY", Method::PUT, "/docs/private/a.txt", &[]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status_as(
+            &app,
+            "DAVE_KEY",
+            Method::PUT,
+            "/docs?acl",
+            &[("x-amz-acl", "public-read-write")]
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status_as(&app, "DAVE_KEY", Method::DELETE, "/docs?policy", &[]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status_as(&app, "DAVE_KEY", Method::DELETE, "/docs", &[]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status_as(
+            &app,
+            "DAVE_KEY",
+            Method::GET,
+            "/docs?list-type=2&prefix=public/",
+            &[]
+        )
+        .await,
+        StatusCode::OK
+    );
+}

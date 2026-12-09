@@ -4,6 +4,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use chrono::{NaiveDateTime, Utc};
+use myfsio_auth::iam::IamDecision;
 use myfsio_auth::policy::{self, RequestContext};
 use myfsio_auth::s3_action::{wildcard_match, wildcard_match_case_sensitive};
 use myfsio_auth::sigv4;
@@ -15,7 +16,7 @@ use std::time::Instant;
 
 use crate::handlers::object_read;
 use crate::middleware::sha_body::{is_hex_sha256, Sha256VerifyBody};
-use crate::services::acl::acl_from_bucket_config;
+use crate::services::acl::{acl_from_bucket_config, ACL_READ_ACP_ACTION};
 use crate::services::peer_nonce::NonceRecordOutcome;
 use crate::state::AppState;
 
@@ -1025,7 +1026,7 @@ pub async fn ui_authorize_list(
 ) -> Result<(), String> {
     let mut ctx = RequestContext::for_principal(Some(principal));
     ctx.set("s3:prefix", prefix.to_string());
-    let iam_allowed = state.iam.authorize_with_context(
+    let iam_decision = state.iam.decide_with_context(
         principal,
         Some(bucket),
         "list",
@@ -1033,6 +1034,10 @@ pub async fn ui_authorize_list(
         Some(prefix),
         &ctx,
     );
+    if iam_decision == IamDecision::ExplicitDeny {
+        return Err("Access denied".to_string());
+    }
+    let iam_allowed = iam_decision == IamDecision::Allow;
     let policy_decision = evaluate_bucket_policy(
         state,
         Some(principal),
@@ -1056,6 +1061,7 @@ pub async fn ui_authorize_list(
         bucket,
         Some(principal.access_key.as_str()),
         "list",
+        None,
         true,
     )
     .await
@@ -1076,7 +1082,7 @@ pub(crate) async fn can_see_bucket_with_context(
     bucket: &str,
     ctx: &RequestContext,
 ) -> bool {
-    let iam_allowed = state.iam.authorize_with_context(
+    let iam_decision = state.iam.decide_with_context(
         principal,
         Some(bucket),
         "list",
@@ -1084,6 +1090,10 @@ pub(crate) async fn can_see_bucket_with_context(
         None,
         ctx,
     );
+    if iam_decision == IamDecision::ExplicitDeny {
+        return false;
+    }
+    let iam_allowed = iam_decision == IamDecision::Allow;
     let policy_decision = evaluate_bucket_policy(
         state,
         Some(principal),
@@ -1107,6 +1117,7 @@ pub(crate) async fn can_see_bucket_with_context(
         bucket,
         Some(principal.access_key.as_str()),
         "list",
+        None,
         true,
     )
     .await
@@ -1131,9 +1142,9 @@ pub(crate) async fn authorize_action(
         }
         _ => ctx,
     };
-    let iam_allowed = principal
+    let iam_decision = principal
         .map(|principal| {
-            state.iam.authorize_with_context(
+            state.iam.decide_with_context(
                 principal,
                 Some(bucket),
                 action,
@@ -1142,7 +1153,11 @@ pub(crate) async fn authorize_action(
                 ctx,
             )
         })
-        .unwrap_or(false);
+        .unwrap_or(IamDecision::ImplicitDeny);
+    if iam_decision == IamDecision::ExplicitDeny {
+        return Err(S3Error::new(S3ErrorCode::AccessDenied, "Access denied"));
+    }
+    let iam_allowed = iam_decision == IamDecision::Allow;
     let policy_decision = evaluate_bucket_policy(
         state, principal, bucket, action, s3_action, object_key, write, ctx,
     )
@@ -1162,6 +1177,7 @@ pub(crate) async fn authorize_action(
         bucket,
         principal.map(|principal| principal.access_key.as_str()),
         action,
+        s3_action,
         principal.is_some(),
     )
     .await
@@ -1184,6 +1200,7 @@ async fn evaluate_bucket_acl(
     bucket: &str,
     principal_id: Option<&str>,
     action: &str,
+    s3_action: Option<&str>,
     is_authenticated: bool,
 ) -> bool {
     let config = match state.storage.get_bucket_config(bucket).await {
@@ -1196,8 +1213,17 @@ async fn evaluate_bucket_acl(
     let Some(acl) = acl_from_bucket_config(value) else {
         return false;
     };
-    acl.allowed_actions(principal_id, is_authenticated)
-        .contains(action)
+    let granted = acl.allowed_actions(principal_id, is_authenticated);
+    granted.contains(action)
+        || (action == "share"
+            && granted.contains(ACL_READ_ACP_ACTION)
+            && s3_action.is_some_and(is_acl_read_action))
+}
+
+fn is_acl_read_action(s3_action: &str) -> bool {
+    s3_action.eq_ignore_ascii_case("s3:GetBucketAcl")
+        || s3_action.eq_ignore_ascii_case("s3:GetObjectAcl")
+        || s3_action.eq_ignore_ascii_case("s3:GetObjectVersionAcl")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -188,6 +188,17 @@ fn default_prefix() -> String {
     "*".to_string()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IamDecision {
+    Allow,
+    ExplicitDeny,
+    ImplicitDeny,
+}
+
+fn is_prefix_scopable_bucket_action(action: &str) -> bool {
+    matches!(action, "list" | "read")
+}
+
 fn default_effect() -> String {
     "Allow".to_string()
 }
@@ -208,7 +219,12 @@ impl IamPolicy {
     }
 
     pub fn is_deny(&self) -> bool {
-        self.effect.trim().eq_ignore_ascii_case("deny")
+        !self.effect.trim().eq_ignore_ascii_case("allow")
+    }
+
+    fn has_scoped_prefix(&self) -> bool {
+        let prefix = self.prefix.trim();
+        !prefix.is_empty() && prefix != "*"
     }
 
     pub fn is_unconditional_full_grant(&self) -> bool {
@@ -764,10 +780,29 @@ impl IamService {
         object_key: Option<&str>,
         ctx: &RequestContext,
     ) -> bool {
+        self.decide_with_context(
+            principal,
+            bucket_name,
+            action,
+            requested_s3_action,
+            object_key,
+            ctx,
+        ) == IamDecision::Allow
+    }
+
+    pub fn decide_with_context(
+        &self,
+        principal: &Principal,
+        bucket_name: Option<&str>,
+        action: &str,
+        requested_s3_action: Option<&str>,
+        object_key: Option<&str>,
+        ctx: &RequestContext,
+    ) -> IamDecision {
         self.reload_if_needed();
 
         if principal.is_admin {
-            return true;
+            return IamDecision::Allow;
         }
 
         let normalized_bucket = bucket_name.unwrap_or("*").trim().to_ascii_lowercase();
@@ -776,21 +811,21 @@ impl IamService {
         let state = self.state.read();
         let user = match state.user_records.get(&principal.user_id) {
             Some(u) => u,
-            None => return false,
+            None => return IamDecision::ImplicitDeny,
         };
 
         if !user.enabled {
-            return false;
+            return IamDecision::ImplicitDeny;
         }
 
         if let Some(ref expires_at) = user.expires_at {
             match expires_at.parse::<DateTime<Utc>>() {
                 Ok(exp) => {
                     if Utc::now() > exp {
-                        return false;
+                        return IamDecision::ImplicitDeny;
                     }
                 }
-                Err(_) => return false,
+                Err(_) => return IamDecision::ImplicitDeny,
             }
         }
 
@@ -805,20 +840,29 @@ impl IamService {
             if let Some(key) = object_key {
                 match prefix_match(&policy.prefix, key, self.case_insensitive_fs) {
                     PrefixMatch::Exact => {}
-                    PrefixMatch::CaseAlias => return false,
+                    PrefixMatch::CaseAlias => return IamDecision::ExplicitDeny,
                     PrefixMatch::Miss => continue,
                 }
+            } else if !policy.is_deny()
+                && policy.has_scoped_prefix()
+                && !is_prefix_scopable_bucket_action(&normalized_action)
+            {
+                continue;
             }
             if !statement_condition_applies(policy, ctx) {
                 continue;
             }
             if policy.is_deny() {
-                return false;
+                return IamDecision::ExplicitDeny;
             }
             allowed = true;
         }
 
-        allowed
+        if allowed {
+            IamDecision::Allow
+        } else {
+            IamDecision::ImplicitDeny
+        }
     }
 
     pub fn authorize_any_bucket(
@@ -2573,5 +2617,110 @@ mod tests {
         let serialized = serde_json::to_value(IamPolicy::allow("docs", &["read"])).unwrap();
         assert!(serialized.get("effect").is_none());
         assert!(serialized.get("condition").is_none());
+    }
+
+    fn decide(
+        svc: &IamService,
+        principal: &Principal,
+        bucket: Option<&str>,
+        action: &str,
+        s3_action: Option<&str>,
+        key: Option<&str>,
+    ) -> IamDecision {
+        let ctx = RequestContext::for_principal(Some(principal));
+        svc.decide_with_context(principal, bucket, action, s3_action, key, &ctx)
+    }
+
+    #[test]
+    fn decision_distinguishes_explicit_and_implicit_deny() {
+        let (svc, _tmp) = service_with(serde_json::json!([
+            {"bucket": "docs", "actions": ["read"]},
+            {"bucket": "secrets", "actions": ["read"], "effect": "Deny"}
+        ]));
+        let principal = svc.get_principal("COND_KEY").unwrap();
+        let get = Some("s3:GetObject");
+        assert_eq!(
+            decide(&svc, &principal, Some("docs"), "read", get, Some("a")),
+            IamDecision::Allow
+        );
+        assert_eq!(
+            decide(&svc, &principal, Some("secrets"), "read", get, Some("a")),
+            IamDecision::ExplicitDeny
+        );
+        assert_eq!(
+            decide(&svc, &principal, Some("other"), "read", get, Some("a")),
+            IamDecision::ImplicitDeny
+        );
+    }
+
+    #[test]
+    fn unknown_effect_fails_closed() {
+        let (svc, _tmp) = service_with(serde_json::json!([
+            {"bucket": "docs", "actions": ["read"], "effect": "Allw"}
+        ]));
+        let principal = svc.get_principal("COND_KEY").unwrap();
+        assert_ne!(
+            decide(
+                &svc,
+                &principal,
+                Some("docs"),
+                "read",
+                Some("s3:GetObject"),
+                Some("a")
+            ),
+            IamDecision::Allow
+        );
+    }
+
+    #[test]
+    fn prefix_scoped_allow_does_not_grant_bucket_or_system_actions() {
+        let (svc, _tmp) = service_with(serde_json::json!([
+            {"bucket": "docs", "actions": ["*"], "prefix": "public/"},
+            {"bucket": "*", "actions": ["system:*"], "prefix": "logs/"}
+        ]));
+        let principal = svc.get_principal("COND_KEY").unwrap();
+        assert_eq!(
+            decide(
+                &svc,
+                &principal,
+                Some("docs"),
+                "write",
+                Some("s3:PutObject"),
+                Some("public/a")
+            ),
+            IamDecision::Allow
+        );
+        assert_eq!(
+            decide(
+                &svc,
+                &principal,
+                Some("docs"),
+                "list",
+                Some("s3:ListBucket"),
+                None
+            ),
+            IamDecision::Allow
+        );
+        for (action, s3_action) in [
+            ("policy", "s3:PutBucketPolicy"),
+            ("delete", "s3:DeleteBucket"),
+            ("share", "s3:PutBucketAcl"),
+        ] {
+            assert_eq!(
+                decide(
+                    &svc,
+                    &principal,
+                    Some("docs"),
+                    action,
+                    Some(s3_action),
+                    None
+                ),
+                IamDecision::ImplicitDeny
+            );
+        }
+        assert_eq!(
+            decide(&svc, &principal, None, "system:gc_run", None, None),
+            IamDecision::ImplicitDeny
+        );
     }
 }

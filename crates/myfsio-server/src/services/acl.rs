@@ -513,6 +513,8 @@ fn is_known_grantee_uri(uri: &str) -> bool {
     )
 }
 
+pub const ACL_READ_ACP_ACTION: &str = "read_acp";
+
 fn is_known_permission(permission: &str) -> bool {
     matches!(
         permission,
@@ -526,11 +528,18 @@ fn is_known_permission(permission: &str) -> bool {
 
 fn permission_to_actions(permission: &str) -> &'static [&'static str] {
     match permission {
-        ACL_PERMISSION_FULL_CONTROL => &["read", "write", "delete", "list", "share"],
+        ACL_PERMISSION_FULL_CONTROL => &[
+            "read",
+            "write",
+            "delete",
+            "list",
+            "share",
+            ACL_READ_ACP_ACTION,
+        ],
         ACL_PERMISSION_WRITE => &["write", "delete"],
         ACL_PERMISSION_WRITE_ACP => &["share"],
         ACL_PERMISSION_READ => &["read", "list"],
-        ACL_PERMISSION_READ_ACP => &["share"],
+        ACL_PERMISSION_READ_ACP => &[ACL_READ_ACP_ACTION],
         _ => &[],
     }
 }
