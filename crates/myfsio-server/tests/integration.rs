@@ -21083,3 +21083,190 @@ async fn test_sse_c_copy_to_unencrypted_destination_drops_key_md5() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(body_bytes(resp).await, plaintext);
 }
+
+#[tokio::test]
+async fn test_object_lock_cannot_be_removed_or_versioning_suspended() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/lock-perm", Body::empty()))
+        .await
+        .unwrap();
+    enable_versioning(&app, "lock-perm").await;
+    assert_eq!(
+        put_object_lock_config(&app, "lock-perm", DEFAULT_LOCK_XML).await,
+        StatusCode::OK
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::DELETE,
+            "/lock-perm?object-lock",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/lock-perm?versioning",
+            Body::from(
+                "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::GET,
+            "/lock-perm?object-lock",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_versioned_lock_bucket_allows_new_versions_and_delete_markers() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/lock-ver", Body::empty()))
+        .await
+        .unwrap();
+    enable_versioning(&app, "lock-ver").await;
+    assert_eq!(
+        put_object_lock_config(&app, "lock-ver", DEFAULT_LOCK_XML).await,
+        StatusCode::OK
+    );
+
+    let put_held = |key: &'static str| {
+        Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/lock-ver/{}", key))
+            .header("x-access-key", TEST_ACCESS_KEY)
+            .header("x-secret-key", TEST_SECRET_KEY)
+            .header("x-amz-object-lock-legal-hold", "ON")
+            .body(Body::from("v1"))
+            .unwrap()
+    };
+    let resp = app.clone().oneshot(put_held("a.txt")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app.clone().oneshot(put_held("b.txt")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/lock-ver/a.txt",
+            Body::from("v2"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::DELETE,
+            "/lock-ver/a.txt",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::POST,
+            "/lock-ver?delete",
+            Body::from("<Delete><Object><Key>b.txt</Key></Object></Delete>"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("<Deleted>"), "{}", body);
+    assert!(!body.contains("<Error>"), "{}", body);
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::GET,
+            "/lock-ver?versions",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(body.matches("<Version>").count(), 3, "{}", body);
+}
+
+#[tokio::test]
+async fn test_object_lock_headers_are_validated_strictly() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/lock-hdr", Body::empty()))
+        .await
+        .unwrap();
+    enable_versioning(&app, "lock-hdr").await;
+    assert_eq!(
+        put_object_lock_config(&app, "lock-hdr", DEFAULT_LOCK_XML).await,
+        StatusCode::OK
+    );
+
+    for (name, value) in [
+        ("x-amz-object-lock-legal-hold", "MAYBE"),
+        ("x-amz-object-lock-mode", "GOVERNANCE"),
+        (
+            "x-amz-object-lock-retain-until-date",
+            "2099-01-01T00:00:00Z",
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/lock-hdr/x.txt")
+                    .header("x-access-key", TEST_ACCESS_KEY)
+                    .header("x-secret-key", TEST_SECRET_KEY)
+                    .header(name, value)
+                    .body(Body::from("x"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "{}: {}",
+            name,
+            value
+        );
+    }
+}

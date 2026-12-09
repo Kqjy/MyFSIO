@@ -294,7 +294,17 @@ pub(super) fn insert_object_lock_metadata(
         .get("x-amz-object-lock-legal-hold")
         .and_then(|v| v.to_str().ok())
     {
-        object_lock::set_legal_hold(metadata, value.eq_ignore_ascii_case("ON"));
+        let enabled = if value.eq_ignore_ascii_case("ON") {
+            true
+        } else if value.eq_ignore_ascii_case("OFF") {
+            false
+        } else {
+            return Err(s3_error_response(S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                "Invalid x-amz-object-lock-legal-hold",
+            )));
+        };
+        object_lock::set_legal_hold(metadata, enabled);
     }
 
     let retention_mode = headers
@@ -303,6 +313,12 @@ pub(super) fn insert_object_lock_metadata(
     let retain_until = headers
         .get("x-amz-object-lock-retain-until-date")
         .and_then(|v| v.to_str().ok());
+    if retention_mode.is_some() != retain_until.is_some() {
+        return Err(s3_error_response(S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            "x-amz-object-lock-mode and x-amz-object-lock-retain-until-date must both be supplied",
+        )));
+    }
     if let (Some(mode), Some(retain_until)) = (retention_mode, retain_until) {
         let mode = match mode.to_ascii_uppercase().as_str() {
             "GOVERNANCE" => object_lock::RetentionMode::GOVERNANCE,

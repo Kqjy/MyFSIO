@@ -164,6 +164,19 @@ pub async fn put_versioning(state: &AppState, bucket: &str, body: Body) -> Respo
         }
     };
 
+    if status == myfsio_common::types::VersioningStatus::Suspended {
+        match state.storage.get_bucket_config(bucket).await {
+            Ok(config) if config.object_lock.is_some() => {
+                return xml_error_response(S3Error::new(
+                    S3ErrorCode::InvalidBucketState,
+                    "Versioning cannot be suspended on a bucket with Object Lock enabled",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => return storage_err(e),
+        }
+    }
+
     match state.storage.set_versioning_status(bucket, status).await {
         Ok(()) => StatusCode::OK.into_response(),
         Err(e) => storage_err(e),
@@ -1372,13 +1385,6 @@ pub async fn set_object_lock_enabled_default(state: &AppState, bucket: &str) -> 
     );
     mutate_bucket_config(state, bucket, StatusCode::OK, move |config| {
         config.object_lock = Some(value);
-    })
-    .await
-}
-
-pub async fn delete_object_lock(state: &AppState, bucket: &str) -> Response {
-    mutate_bucket_config(state, bucket, StatusCode::NO_CONTENT, |config| {
-        config.object_lock = None;
     })
     .await
 }

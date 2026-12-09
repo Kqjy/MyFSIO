@@ -285,6 +285,11 @@ pub(super) async fn ensure_object_lock_allows_write(
     key: &str,
     bypass_governance: bool,
 ) -> Result<(), Response> {
+    match state.storage.get_versioning_status(bucket).await {
+        Ok(myfsio_common::types::VersioningStatus::Enabled) => return Ok(()),
+        Ok(_) => {}
+        Err(err) => return Err(storage_err_response(err)),
+    }
     let head_res = state.storage.head_object(bucket, key).await;
     let needs_lock_check = match &head_res {
         Ok(_) => true,

@@ -841,7 +841,6 @@ pub async fn delete_bucket(
             BucketSubresource::Website => config::delete_website(&state, &bucket).await,
             BucketSubresource::Policy => config::delete_policy(&state, &bucket).await,
             BucketSubresource::Replication => config::delete_replication(&state, &bucket).await,
-            BucketSubresource::ObjectLock => config::delete_object_lock(&state, &bucket).await,
             BucketSubresource::OwnershipControls => {
                 config::delete_ownership_controls(&state, &bucket).await
             }
@@ -851,6 +850,7 @@ pub async fn delete_bucket(
             BucketSubresource::Notification => config::delete_notification(&state, &bucket).await,
             BucketSubresource::Logging => config::delete_logging(&state, &bucket).await,
             BucketSubresource::Acl
+            | BucketSubresource::ObjectLock
             | BucketSubresource::Versioning
             | BucketSubresource::Versions
             | BucketSubresource::Uploads
