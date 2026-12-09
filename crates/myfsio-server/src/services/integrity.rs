@@ -1229,6 +1229,7 @@ fn collect_index_entries(meta_root: &Path) -> HashMap<String, IndexEntryInfo> {
     }
 
     let mut sidecar_keys: HashSet<String> = HashSet::new();
+    let mut hashed_sidecar_keys: HashSet<String> = HashSet::new();
     let mut stack: Vec<PathBuf> = vec![meta_root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let rd = match std::fs::read_dir(&dir) {
@@ -1307,6 +1308,11 @@ fn collect_index_entries(meta_root: &Path) -> HashMap<String, IndexEntryInfo> {
                     }
                 };
                 let full_key = join_meta_key(&dir_prefix, &entry_name);
+                if is_hashed_sidecar {
+                    hashed_sidecar_keys.insert(full_key.clone());
+                } else if hashed_sidecar_keys.contains(&full_key) {
+                    continue;
+                }
                 sidecar_keys.insert(full_key.clone());
                 out.insert(
                     full_key,

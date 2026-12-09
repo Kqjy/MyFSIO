@@ -813,3 +813,89 @@ fn test_foreign_sidecar_without_owner_copy_blocks_write() {
     .unwrap();
     assert!(FsStorageBackend::foreign_sidecar_blocks_write(&legacy, &digest_name).is_ok());
 }
+
+#[tokio::test]
+async fn test_digest_key_reads_index_entry_past_stale_foreign_legacy_sidecar() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("idx-bkt").await.unwrap();
+    let long_name = "f".repeat(240);
+    let digest_name = hex::encode(sha2::Sha256::digest(long_name.as_bytes()));
+    put_compliance_locked_long_key(&backend, "idx-bkt", &long_name).await;
+    let meta_root = backend.bucket_meta_root("idx-bkt");
+    let current = meta_root.join(FsStorageBackend::sidecar_file_name(&long_name));
+    let legacy = meta_root.join(format!(
+        "{}{}{}",
+        SIDECAR_FILE_PREFIX, digest_name, SIDECAR_FILE_EXT
+    ));
+    std::fs::copy(&current, &legacy).unwrap();
+    std::fs::write(
+        meta_root.join(INDEX_FILE),
+        serde_json::json!({
+            digest_name.clone(): { "metadata": { "__etag__": "from-index" } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    backend.meta_read_cache.lock().clear();
+
+    let entry = backend
+        .read_index_entry_sync("idx-bkt", &digest_name)
+        .unwrap();
+    assert_eq!(entry["metadata"]["__etag__"], "from-index");
+}
+
+#[tokio::test]
+async fn test_hashed_sidecar_without_entry_name_fails_closed() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("noname-bkt").await.unwrap();
+    let long_name = "g".repeat(240);
+    let meta_root = backend.bucket_meta_root("noname-bkt");
+    std::fs::create_dir_all(&meta_root).unwrap();
+    std::fs::write(
+        meta_root.join(FsStorageBackend::sidecar_file_name(&long_name)),
+        serde_json::json!({ "metadata": { "__etag__": "x" } }).to_string(),
+    )
+    .unwrap();
+    backend.meta_read_cache.lock().clear();
+
+    let entry = backend
+        .read_index_entry_sync("noname-bkt", &long_name)
+        .unwrap();
+    assert!(FsStorageBackend::entry_marks_unreadable_metadata(&entry));
+}
+
+#[tokio::test]
+async fn test_listing_prefers_hashed_sidecar_over_stale_legacy_copy() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("list-bkt").await.unwrap();
+    let long_name = "h".repeat(240);
+    let digest_name = hex::encode(sha2::Sha256::digest(long_name.as_bytes()));
+    let meta_root = backend.bucket_meta_root("list-bkt");
+    std::fs::create_dir_all(&meta_root).unwrap();
+    std::fs::write(
+        meta_root.join(FsStorageBackend::sidecar_file_name(&long_name)),
+        serde_json::json!({
+            SIDECAR_ENTRY_NAME_FIELD: long_name,
+            "metadata": { "__etag__": "new" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        meta_root.join(format!(
+            "{}{}{}",
+            SIDECAR_FILE_PREFIX, digest_name, SIDECAR_FILE_EXT
+        )),
+        serde_json::json!({
+            SIDECAR_ENTRY_NAME_FIELD: long_name,
+            "metadata": { "__etag__": "old" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for _ in 0..4 {
+        let out = backend.load_dir_index_full_sync("list-bkt", Path::new(""));
+        assert_eq!(out[&long_name].0.as_deref(), Some("new"));
+    }
+}

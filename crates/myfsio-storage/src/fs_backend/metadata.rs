@@ -85,6 +85,7 @@ impl FsStorageBackend {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.bucket_meta_root(bucket_name));
         if let Ok(read_dir) = std::fs::read_dir(&dir) {
+            let mut hashed_entries = std::collections::HashSet::new();
             for dirent in read_dir.flatten() {
                 let file_name = dirent.file_name();
                 let Some(name) = file_name.to_str() else {
@@ -120,6 +121,11 @@ impl FsStorageBackend {
                 let Some(entry_name) = Self::sidecar_entry_name_from_file(name, &entry) else {
                     continue;
                 };
+                if name.starts_with(SIDECAR_HASHED_FILE_PREFIX) {
+                    hashed_entries.insert(entry_name.clone());
+                } else if hashed_entries.contains(&entry_name) {
+                    continue;
+                }
                 let fields = Self::listing_fields_from_meta(
                     entry.get("metadata").and_then(|m| m.as_object()),
                 );
@@ -234,6 +240,9 @@ impl FsStorageBackend {
         to: &Path,
         expected_recorded: &str,
     ) -> std::io::Result<()> {
+        if from == to {
+            return Ok(());
+        }
         let (outer, inner) = self.lock_sidecar_pair(from, to);
         let _outer_guard = outer.lock();
         let _inner_guard = inner.lock();
@@ -388,6 +397,52 @@ impl FsStorageBackend {
             .unwrap_or(false)
     }
 
+    fn read_sidecar_for_entry(
+        path: &Path,
+        entry_name: &str,
+        hashed: bool,
+    ) -> Option<HashMap<String, Value>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                return Some(Self::corrupt_metadata_entry(format!(
+                    "metadata sidecar unreadable: {}",
+                    err
+                )))
+            }
+        };
+        let entry = match serde_json::from_str::<HashMap<String, Value>>(&text) {
+            Ok(entry) => entry,
+            Err(err) => {
+                return Some(Self::corrupt_metadata_entry(format!(
+                    "metadata sidecar unreadable: {}",
+                    err
+                )))
+            }
+        };
+        let recorded = entry.get(SIDECAR_ENTRY_NAME_FIELD).and_then(Value::as_str);
+        match recorded {
+            Some(name) if name == entry_name => Some(entry),
+            Some(other) if hashed => Some(Self::corrupt_metadata_entry(format!(
+                "metadata sidecar recorded for another entry: {}",
+                other
+            ))),
+            None if hashed => Some(Self::corrupt_metadata_entry(
+                "hashed metadata sidecar has no entry name".to_string(),
+            )),
+            Some(_) => None,
+            None => Some(entry),
+        }
+    }
+
+    fn read_legacy_hashed_sidecar(path: &Path, entry_name: &str) -> Option<HashMap<String, Value>> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let entry: HashMap<String, Value> = serde_json::from_str(&text).ok()?;
+        (entry.get(SIDECAR_ENTRY_NAME_FIELD).and_then(Value::as_str) == Some(entry_name))
+            .then_some(entry)
+    }
+
     pub(super) fn read_index_entry_sync(
         &self,
         bucket_name: &str,
@@ -400,54 +455,32 @@ impl FsStorageBackend {
             }
         }
 
-        let (mut sidecar_path, entry_name) = self.sidecar_file_for_key(bucket_name, key);
-        if !sidecar_path.exists() {
-            if let Some(legacy) = Self::legacy_hashed_sidecar_for(&sidecar_path, &entry_name) {
-                sidecar_path = legacy;
-            }
-        }
+        let (sidecar_path, entry_name) = self.sidecar_file_for_key(bucket_name, key);
         let is_hashed_sidecar = sidecar_path
             .file_name()
             .is_some_and(|n| n.to_string_lossy().starts_with(SIDECAR_HASHED_FILE_PREFIX));
-        let foreign_owner = Self::sidecar_recorded_entry_name(&sidecar_path)
-            .filter(|recorded| recorded != &entry_name);
-        let result = if let Some(recorded) = foreign_owner {
-            if is_hashed_sidecar {
+        let mut sidecar_entry =
+            Self::read_sidecar_for_entry(&sidecar_path, &entry_name, is_hashed_sidecar);
+        if sidecar_entry.is_none() && is_hashed_sidecar {
+            if let Some(dir) = sidecar_path.parent() {
+                let legacy = dir.join(Self::legacy_hashed_sidecar_file_name(&entry_name));
+                sidecar_entry = Self::read_legacy_hashed_sidecar(&legacy, &entry_name);
+            }
+            if sidecar_entry.is_none() {
+                sidecar_entry =
+                    Self::read_sidecar_for_entry(&sidecar_path, &entry_name, is_hashed_sidecar);
+            }
+        }
+        let result = if let Some(entry) = sidecar_entry {
+            if Self::entry_marks_unreadable_metadata(&entry) {
                 tracing::warn!(
-                    "metadata sidecar {} for {}/{} is recorded for {:?}; failing closed",
+                    "unusable metadata sidecar {} for {}/{}; failing closed",
                     sidecar_path.display(),
                     bucket_name,
-                    key,
-                    recorded
+                    key
                 );
-                Some(Self::corrupt_metadata_entry(format!(
-                    "metadata sidecar recorded for another entry: {}",
-                    recorded
-                )))
-            } else {
-                None
             }
-        } else if sidecar_path.exists() {
-            match std::fs::read_to_string(&sidecar_path)
-                .map_err(|e| e.to_string())
-                .and_then(|s| {
-                    serde_json::from_str::<HashMap<String, Value>>(&s).map_err(|e| e.to_string())
-                }) {
-                Ok(entry) => Some(entry),
-                Err(err) => {
-                    tracing::warn!(
-                        "unreadable metadata sidecar {} for {}/{}: {}; failing closed",
-                        sidecar_path.display(),
-                        bucket_name,
-                        key,
-                        err
-                    );
-                    Some(Self::corrupt_metadata_entry(format!(
-                        "metadata sidecar unreadable: {}",
-                        err
-                    )))
-                }
-            }
+            Some(entry)
         } else {
             let (index_path, _) = self.index_file_for_key(bucket_name, key);
             if index_path.exists() {
@@ -608,7 +641,10 @@ impl FsStorageBackend {
             let foreign = Self::sidecar_recorded_entry_name(&sidecar_path)
                 .is_some_and(|recorded| recorded != entry_name);
             if !foreign {
-                std::fs::remove_file(&sidecar_path)?;
+                match std::fs::remove_file(&sidecar_path) {
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+                    _ => {}
+                }
             }
         }
         self.remove_legacy_hashed_sidecar(&sidecar_path, &entry_name)?;
