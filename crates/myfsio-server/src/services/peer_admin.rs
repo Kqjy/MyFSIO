@@ -222,6 +222,7 @@ use crate::stores::connections::RemoteConnection;
 pub struct PeerAdminClient {
     client: Option<reqwest::Client>,
     allow_internal_endpoints: bool,
+    require_https: bool,
 }
 
 pub enum PeerAdminStatus {
@@ -479,7 +480,13 @@ impl PeerAdminClient {
         Self {
             client,
             allow_internal_endpoints,
+            require_https: false,
         }
+    }
+
+    pub fn with_require_https(mut self, require_https: bool) -> Self {
+        self.require_https = require_https;
+        self
     }
 
     fn sign_get(
@@ -587,6 +594,7 @@ impl PeerAdminClient {
     }
 
     async fn guard_endpoint(&self, endpoint: &str) -> Result<(), String> {
+        check_endpoint_scheme(endpoint, self.require_https)?;
         if self.allow_internal_endpoints {
             return Ok(());
         }
@@ -631,7 +639,11 @@ impl PeerAdminClient {
         };
         let status = resp.status();
         if status.is_success() {
-            return match resp.json::<Value>().await {
+            let bytes = match read_capped_body(resp, MAX_PEER_RESPONSE_BYTES).await {
+                Ok(b) => b,
+                Err(e) => return PeerAdminStatus::Unreachable(e),
+            };
+            return match serde_json::from_slice::<Value>(&bytes) {
                 Ok(v) => PeerAdminStatus::Ok(v),
                 Err(e) => PeerAdminStatus::InvalidJson(format!("invalid json: {}", e)),
             };
@@ -641,7 +653,10 @@ impl PeerAdminClient {
             .get(reqwest::header::SERVER)
             .and_then(|v| v.to_str().ok())
             .map(|v| v.to_string());
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = read_capped_body(resp, MAX_PEER_RESPONSE_BYTES)
+            .await
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         let body = parse_error_body(&body_text, server_header.as_deref());
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             PeerAdminStatus::Unauthorized {
@@ -720,11 +735,9 @@ impl PeerAdminClient {
             None => host.clone(),
         };
         let canonical_uri = parsed.path().to_string();
-        let canonical_uri = if canonical_uri.is_empty() {
-            "/".to_string()
-        } else {
-            canonical_uri
-        };
+        if !canonical_uri.starts_with(RELAY_PATH_PREFIX) {
+            return Err(format!("relay path must stay under {}", RELAY_PATH_PREFIX));
+        }
 
         let now = Utc::now();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
@@ -868,11 +881,7 @@ impl PeerAdminClient {
                 }
             }
         }
-        let resp_body = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("body read failed: {}", e))?
-            .to_vec();
+        let resp_body = read_capped_body(resp, MAX_PEER_RESPONSE_BYTES).await?;
         Ok(RelayResponse {
             status,
             content_type: resp_content_type,
@@ -880,6 +889,50 @@ impl PeerAdminClient {
             peer_headers,
         })
     }
+}
+
+pub const MAX_PEER_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub const RELAY_PATH_PREFIX: &str = "/myfsio/admin/peer/";
+
+pub fn check_endpoint_scheme(endpoint: &str, require_https: bool) -> Result<(), String> {
+    if require_https && !endpoint.trim().to_ascii_lowercase().starts_with("https://") {
+        return Err(
+            "endpoint rejected: PEER_REQUIRE_HTTPS is enabled and the connection endpoint is not https"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+pub fn is_safe_relay_sub_path(sub_path: &str) -> bool {
+    if sub_path.is_empty() || sub_path.contains('\\') {
+        return false;
+    }
+    let lowered = sub_path.to_ascii_lowercase();
+    if lowered.contains("%2f") || lowered.contains("%5c") || lowered.contains("%2e") {
+        return false;
+    }
+    sub_path
+        .split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+async fn read_capped_body(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|len| len > limit as u64) {
+        return Err(format!("peer response exceeds {} bytes", limit));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("body read failed: {}", e))?
+    {
+        if buf.len() + chunk.len() > limit {
+            return Err(format!("peer response exceeds {} bytes", limit));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 pub struct RelayResponse {
@@ -892,6 +945,42 @@ pub struct RelayResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_https_rejects_plain_http_connection_endpoints() {
+        assert!(check_endpoint_scheme("http://peer.example:9000", true).is_err());
+        assert!(check_endpoint_scheme("HTTPS://peer.example", true).is_ok());
+        assert!(check_endpoint_scheme("http://peer.example", false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn client_with_require_https_refuses_http_endpoint() {
+        let client = PeerAdminClient::new(Duration::from_secs(1), Duration::from_secs(1), true)
+            .with_require_https(true);
+        let err = client
+            .guard_endpoint("http://127.0.0.1:1")
+            .await
+            .unwrap_err();
+        assert!(err.contains("PEER_REQUIRE_HTTPS"));
+    }
+
+    #[test]
+    fn relay_sub_path_rejects_traversal_and_encoded_separators() {
+        assert!(is_safe_relay_sub_path("buckets/foo"));
+        for bad in [
+            "",
+            "..",
+            "../../admin/users",
+            "a/./b",
+            "a//b",
+            "a/%2e%2e/b",
+            "a%2Fb",
+            "a\\..\\b",
+            "a/",
+        ] {
+            assert!(!is_safe_relay_sub_path(bad), "{}", bad);
+        }
+    }
 
     const CLOUDFLARE_403: &str = "<html>\n<head><title>403 Forbidden</title></head>\n<body>\n<center><h1>403 Forbidden</h1></center>\n<hr><center>cloudflare</center>\n</body>\n</html>";
 

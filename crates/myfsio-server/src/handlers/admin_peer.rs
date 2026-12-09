@@ -503,6 +503,14 @@ pub async fn relay_outbound(
         );
     }
 
+    if !crate::services::peer_admin::is_safe_relay_sub_path(&sub_path) {
+        return json_error(
+            "InvalidArgument",
+            "Relay path must not contain empty, '.', '..' or encoded separator segments",
+            StatusCode::BAD_REQUEST,
+        );
+    }
+
     let method = req.method().clone();
     let query = req
         .uri()

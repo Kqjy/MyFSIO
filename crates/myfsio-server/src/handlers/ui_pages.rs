@@ -1745,7 +1745,8 @@ async fn build_cluster_sites(state: &AppState) -> Vec<Value> {
         connect_to,
         read_to,
         state.config.allow_internal_endpoints,
-    );
+    )
+    .with_require_https(state.config.peer_require_https);
 
     let mut peer_futures = Vec::new();
     for peer in peers {

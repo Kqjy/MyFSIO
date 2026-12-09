@@ -333,11 +333,14 @@ impl AppState {
         let templates = init_templates(&config.templates_dir, &config.display_timezone);
         let access_logging = Arc::new(AccessLoggingService::new(&config.storage_root));
         let session_ttl = Duration::from_secs(config.session_lifetime_days.saturating_mul(86_400));
-        let peer_admin = Arc::new(PeerAdminClient::new(
-            Duration::from_secs(3),
-            Duration::from_secs(5),
-            config.allow_internal_endpoints,
-        ));
+        let peer_admin = Arc::new(
+            PeerAdminClient::new(
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+                config.allow_internal_endpoints,
+            )
+            .with_require_https(config.peer_require_https),
+        );
         let nonce_cap = NonZeroUsize::new(config.peer_nonce_cache_size.max(1))
             .unwrap_or_else(|| NonZeroUsize::new(10_000).unwrap());
         let peer_nonce_store = Arc::new(PeerNonceStore::new(
