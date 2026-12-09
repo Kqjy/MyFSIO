@@ -1584,6 +1584,7 @@ fn s3_error_response(code: S3ErrorCode, message: &str, _status: StatusCode) -> R
     crate::s3_response::s3_error_response(S3Error::new(code, message.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn list_object_versions(
     state: &AppState,
     bucket: &str,
@@ -1592,6 +1593,7 @@ pub async fn list_object_versions(
     key_marker: Option<&str>,
     version_id_marker: Option<&str>,
     max_keys: usize,
+    encoding_type: Option<&str>,
 ) -> Response {
     match state.storage.bucket_exists(bucket).await {
         Ok(true) => {}
@@ -1767,7 +1769,13 @@ pub async fn list_object_versions(
             "Version"
         };
         rendered.push_str(&format!("<{}>", tag));
-        rendered.push_str(&format!("<Key>{}</Key>", xml_escape(&entry.key)));
+        rendered.push_str(&format!(
+            "<Key>{}</Key>",
+            xml_escape(&myfsio_xml::response::maybe_url_encode(
+                &entry.key,
+                encoding_type
+            ))
+        ));
         rendered.push_str(&format!(
             "<VersionId>{}</VersionId>",
             xml_escape(&entry.version_id)
@@ -1799,9 +1807,18 @@ pub async fn list_object_versions(
         <ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
     );
     xml.push_str(&format!("<Name>{}</Name>", xml_escape(bucket)));
-    xml.push_str(&format!("<Prefix>{}</Prefix>", xml_escape(prefix_str)));
+    xml.push_str(&format!(
+        "<Prefix>{}</Prefix>",
+        xml_escape(&myfsio_xml::response::maybe_url_encode(
+            prefix_str,
+            encoding_type
+        ))
+    ));
     if !km.is_empty() {
-        xml.push_str(&format!("<KeyMarker>{}</KeyMarker>", xml_escape(km)));
+        xml.push_str(&format!(
+            "<KeyMarker>{}</KeyMarker>",
+            xml_escape(&myfsio_xml::response::maybe_url_encode(km, encoding_type))
+        ));
     } else {
         xml.push_str("<KeyMarker></KeyMarker>");
     }
@@ -1815,13 +1832,19 @@ pub async fn list_object_versions(
     }
     xml.push_str(&format!("<MaxKeys>{}</MaxKeys>", max_keys));
     if !delim.is_empty() {
-        xml.push_str(&format!("<Delimiter>{}</Delimiter>", xml_escape(delim)));
+        xml.push_str(&format!(
+            "<Delimiter>{}</Delimiter>",
+            xml_escape(&myfsio_xml::response::maybe_url_encode(
+                delim,
+                encoding_type
+            ))
+        ));
     }
     xml.push_str(&format!("<IsTruncated>{}</IsTruncated>", is_truncated));
     if let Some(ref nk) = next_key_marker {
         xml.push_str(&format!(
             "<NextKeyMarker>{}</NextKeyMarker>",
-            xml_escape(nk)
+            xml_escape(&myfsio_xml::response::maybe_url_encode(nk, encoding_type))
         ));
     }
     if let Some(ref nv) = next_version_id_marker {
@@ -1830,12 +1853,20 @@ pub async fn list_object_versions(
             xml_escape(nv)
         ));
     }
+    if let Some(encoding) = encoding_type {
+        if !encoding.is_empty() {
+            xml.push_str(&format!(
+                "<EncodingType>{}</EncodingType>",
+                xml_escape(encoding)
+            ));
+        }
+    }
 
     xml.push_str(&rendered);
     for cp in &common_prefixes {
         xml.push_str(&format!(
             "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
-            xml_escape(cp)
+            xml_escape(&myfsio_xml::response::maybe_url_encode(cp, encoding_type))
         ));
     }
 

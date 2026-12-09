@@ -94,7 +94,7 @@ pub fn list_buckets_xml(
     String::from_utf8(writer.into_inner().into_inner()).unwrap()
 }
 
-fn maybe_url_encode(value: &str, encoding_type: Option<&str>) -> String {
+pub fn maybe_url_encode(value: &str, encoding_type: Option<&str>) -> String {
     if matches!(encoding_type, Some(v) if v.eq_ignore_ascii_case("url")) {
         percent_encoding::utf8_percent_encode(value, KEY_ENCODE_SET).to_string()
     } else {
@@ -455,10 +455,17 @@ pub fn list_objects_v1_xml_full(
             .filter(|nm| !nm.is_empty())
             .map(|nm| nm.to_string())
             .or_else(|| {
-                if !delimiter.is_empty() {
-                    common_prefixes.last().cloned()
+                let last_object = objects.last().map(|o| o.key.as_str());
+                let last_prefix = if !delimiter.is_empty() {
+                    common_prefixes.last().map(String::as_str)
                 } else {
-                    objects.last().map(|o| o.key.clone())
+                    None
+                };
+                match (last_object, last_prefix) {
+                    (Some(o), Some(cp)) => Some(o.max(cp).to_string()),
+                    (Some(o), None) => Some(o.to_string()),
+                    (None, Some(cp)) => Some(cp.to_string()),
+                    (None, None) => None,
                 }
             });
         if let Some(nm) = fallback {
@@ -971,5 +978,54 @@ mod tests {
         assert!(xml.contains("<DisplayName>Alice A.</DisplayName>"));
         assert!(xml.contains("<ID>myfsio</ID>"));
         assert!(xml.contains("<DisplayName>MyFSIO Service</DisplayName>"));
+    }
+
+    #[test]
+    fn test_list_v1_next_marker_fallback_uses_objects_and_common_prefixes() {
+        let objects = vec![
+            ObjectMeta::new("a.txt".to_string(), 1, Utc::now()),
+            ObjectMeta::new("z.txt".to_string(), 1, Utc::now()),
+        ];
+        let xml_only_objects =
+            list_objects_v1_xml("my-bucket", "", "", "/", 2, &objects, &[], true, None);
+        assert!(
+            xml_only_objects.contains("<NextMarker>z.txt</NextMarker>"),
+            "{}",
+            xml_only_objects
+        );
+
+        let xml_both_object_last = list_objects_v1_xml(
+            "my-bucket",
+            "",
+            "",
+            "/",
+            3,
+            &objects,
+            &["m/".to_string()],
+            true,
+            None,
+        );
+        assert!(
+            xml_both_object_last.contains("<NextMarker>z.txt</NextMarker>"),
+            "{}",
+            xml_both_object_last
+        );
+
+        let xml_both_prefix_last = list_objects_v1_xml(
+            "my-bucket",
+            "",
+            "",
+            "/",
+            3,
+            &[ObjectMeta::new("a.txt".to_string(), 1, Utc::now())],
+            &["z/".to_string()],
+            true,
+            None,
+        );
+        assert!(
+            xml_both_prefix_last.contains("<NextMarker>z/</NextMarker>"),
+            "{}",
+            xml_both_prefix_last
+        );
     }
 }

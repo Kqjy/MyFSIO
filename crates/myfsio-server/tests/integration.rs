@@ -19638,3 +19638,162 @@ async fn test_aws_chunked_trailing_checksums_persist_to_metadata() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_list_versions_and_v1_max_keys_zero_respect_encoding_type_url() {
+    let (app, _tmp) = test_app();
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/ver-enc-bucket",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let enable_ver = app
+        .clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/ver-enc-bucket?versioning",
+            Body::from(
+                "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(enable_ver.status(), StatusCode::OK);
+
+    for key in [
+        "dir%20a/file%20one.txt",
+        "dir%20a/file%20two.txt",
+        "dir%20b/sub%20dir/item.txt",
+    ] {
+        let put = app
+            .clone()
+            .oneshot(signed_request(
+                Method::PUT,
+                &format!("/ver-enc-bucket/{}", key),
+                Body::from("v1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK, "key={}", key);
+    }
+
+    let versions = app
+        .clone()
+        .oneshot(signed_request(
+            Method::GET,
+            "/ver-enc-bucket?versions&prefix=dir%20a/&max-keys=1&encoding-type=url",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(versions.status(), StatusCode::OK);
+    let versions_body = String::from_utf8(
+        versions
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        versions_body.contains("<EncodingType>url</EncodingType>"),
+        "{}",
+        versions_body
+    );
+    assert!(
+        versions_body.contains("<Prefix>dir%20a/</Prefix>"),
+        "{}",
+        versions_body
+    );
+    assert!(
+        versions_body.contains("<Key>dir%20a/file%20one.txt</Key>"),
+        "{}",
+        versions_body
+    );
+    assert!(
+        versions_body.contains("<NextKeyMarker>dir%20a/file%20one.txt</NextKeyMarker>"),
+        "{}",
+        versions_body
+    );
+
+    let versions_delim = app
+        .clone()
+        .oneshot(signed_request(
+            Method::GET,
+            "/ver-enc-bucket?versions&prefix=dir%20b/&delimiter=/&key-marker=dir%20a/file%20one.txt&encoding-type=url",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(versions_delim.status(), StatusCode::OK);
+    let versions_delim_body = String::from_utf8(
+        versions_delim
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        versions_delim_body.contains("<KeyMarker>dir%20a/file%20one.txt</KeyMarker>"),
+        "{}",
+        versions_delim_body
+    );
+    assert!(
+        versions_delim_body
+            .contains("<CommonPrefixes><Prefix>dir%20b/sub%20dir/</Prefix></CommonPrefixes>"),
+        "{}",
+        versions_delim_body
+    );
+
+    let v1_zero = app
+        .oneshot(signed_request(
+            Method::GET,
+            "/ver-enc-bucket?max-keys=0&prefix=dir%20a/&marker=dir%20a/file%20one.txt&delimiter=%20&encoding-type=url",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(v1_zero.status(), StatusCode::OK);
+    let v1_zero_body = String::from_utf8(
+        v1_zero
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        v1_zero_body.contains("<EncodingType>url</EncodingType>"),
+        "{}",
+        v1_zero_body
+    );
+    assert!(
+        v1_zero_body.contains("<Prefix>dir%20a/</Prefix>"),
+        "{}",
+        v1_zero_body
+    );
+    assert!(
+        v1_zero_body.contains("<Marker>dir%20a/file%20one.txt</Marker>"),
+        "{}",
+        v1_zero_body
+    );
+    assert!(
+        v1_zero_body.contains("<Delimiter>%20</Delimiter>"),
+        "{}",
+        v1_zero_body
+    );
+}

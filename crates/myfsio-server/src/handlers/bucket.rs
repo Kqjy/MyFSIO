@@ -356,6 +356,7 @@ pub async fn get_bucket(
                     query.key_marker.as_deref(),
                     query.version_id_marker.as_deref(),
                     max_keys,
+                    query.encoding_type.as_deref(),
                 )
                 .await
             }
@@ -448,7 +449,7 @@ pub async fn get_bucket(
                 &[],
                 false,
                 None,
-                None,
+                encoding_type,
                 Some(owner_id_ref),
                 Some(owner_display_ref),
             )
