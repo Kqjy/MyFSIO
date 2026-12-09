@@ -2368,7 +2368,7 @@ fn parse_tagging_xml(xml: &str) -> Result<Vec<myfsio_common::types::Tag>, String
                 current_element.clear();
             }
             Ok(quick_xml::events::Event::Eof) => break,
-            Err(_) => break,
+            Err(err) => return Err(format!("Malformed tagging XML: {}", err)),
             _ => {}
         }
         buf.clear();
@@ -2531,6 +2531,12 @@ mod tagging_xml_tests {
             );
             assert!(parse_tagging_xml(&in_value).is_err(), "value {reference}");
         }
+    }
+
+    #[test]
+    fn parse_tagging_rejects_malformed_xml() {
+        let xml = "<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></Wrong></Tagging>";
+        assert!(parse_tagging_xml(xml).is_err());
     }
 }
 
