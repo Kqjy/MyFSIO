@@ -223,13 +223,16 @@ mkdir -p "$(dirname "$SECRET_FILE")"
 if [[ -s "$SECRET_FILE" ]]; then
     echo "  [OK] Existing secret found at $SECRET_FILE - preserving"
 elif [[ -n "${SECRET_KEY:-}" ]]; then
+    rm -f "$SECRET_FILE"
     (umask 077; printf '%s' "$SECRET_KEY" > "$SECRET_FILE")
     chmod 600 "$SECRET_FILE"
     echo "  [OK] Wrote SECRET_KEY from environment to $SECRET_FILE"
 else
     if command -v openssl &>/dev/null; then
+        rm -f "$SECRET_FILE"
         (umask 077; printf '%s' "$(openssl rand -base64 32)" > "$SECRET_FILE")
     elif [[ -r /dev/urandom ]]; then
+        rm -f "$SECRET_FILE"
         (umask 077; printf '%s' "$(head -c 32 /dev/urandom | base64)" > "$SECRET_FILE")
     else
         echo "  [ERROR] Neither openssl nor /dev/urandom available; cannot generate secret"
