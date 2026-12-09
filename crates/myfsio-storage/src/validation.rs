@@ -136,6 +136,7 @@ pub fn validate_object_key(
             || *part == ".__myfsio_keydata__"
             || *part == ".__myfsio_empty__"
             || part.starts_with(".__myfsio_meta__")
+            || part.starts_with(".__myfsio_meta_h__")
             || part.starts_with("_index.json")
         {
             return Some("Object key segment uses a reserved internal name".to_string());

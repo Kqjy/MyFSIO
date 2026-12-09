@@ -54,6 +54,7 @@ pub const META_KEY_CORRUPTION_LAST_RETRY_AT: &str = "__corruption_last_retry_at_
 pub const META_KEY_PART_SIZES: &str = "__part_sizes__";
 
 pub const SIDECAR_FILE_PREFIX: &str = ".__myfsio_meta__";
+pub const SIDECAR_HASHED_FILE_PREFIX: &str = ".__myfsio_meta_h__";
 pub const SIDECAR_FILE_EXT: &str = ".json";
 pub const SIDECAR_ENTRY_NAME_FIELD: &str = "__entry_name__";
 pub const SIDECAR_COMMIT_BUCKET_FIELD: &str = "__commit_bucket__";

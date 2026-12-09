@@ -557,3 +557,117 @@ fn test_sidecar_names_reserved_in_validation() {
     )
     .is_some());
 }
+
+#[tokio::test]
+async fn test_digest_named_key_does_not_clobber_long_key_metadata() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("clash-bkt").await.unwrap();
+    let long_name = "q".repeat(240);
+    let digest_name = hex::encode(sha2::Sha256::digest(long_name.as_bytes()));
+    let mut locked = HashMap::new();
+    locked.insert("__legal_hold__".to_string(), "ON".to_string());
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(b"locked".to_vec()));
+    backend
+        .put_object("clash-bkt", &long_name, data, Some(locked))
+        .await
+        .unwrap();
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(b"plain".to_vec()));
+    backend
+        .put_object("clash-bkt", &digest_name, data, None)
+        .await
+        .unwrap();
+
+    assert_ne!(
+        FsStorageBackend::sidecar_file_name(&long_name),
+        FsStorageBackend::sidecar_file_name(&digest_name)
+    );
+    let long_meta = backend
+        .get_object_metadata("clash-bkt", &long_name)
+        .await
+        .unwrap();
+    assert_eq!(
+        long_meta.get("__legal_hold__").map(String::as_str),
+        Some("ON")
+    );
+    let digest_meta = backend
+        .get_object_metadata("clash-bkt", &digest_name)
+        .await
+        .unwrap();
+    assert!(!digest_meta.contains_key("__legal_hold__"));
+}
+
+#[tokio::test]
+async fn test_legacy_hashed_sidecar_is_relocated_before_digest_key_write() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("legacy-bkt").await.unwrap();
+    let long_name = "r".repeat(240);
+    let digest_name = hex::encode(sha2::Sha256::digest(long_name.as_bytes()));
+    let mut locked = HashMap::new();
+    locked.insert("__legal_hold__".to_string(), "ON".to_string());
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(b"locked".to_vec()));
+    backend
+        .put_object("legacy-bkt", &long_name, data, Some(locked))
+        .await
+        .unwrap();
+    let meta_root = backend.bucket_meta_root("legacy-bkt");
+    let current = meta_root.join(FsStorageBackend::sidecar_file_name(&long_name));
+    let legacy = meta_root.join(format!(
+        "{}{}{}",
+        SIDECAR_FILE_PREFIX, digest_name, SIDECAR_FILE_EXT
+    ));
+    std::fs::rename(&current, &legacy).unwrap();
+    backend.meta_read_cache.lock().clear();
+
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(b"plain".to_vec()));
+    backend
+        .put_object("legacy-bkt", &digest_name, data, None)
+        .await
+        .unwrap();
+    backend.meta_read_cache.lock().clear();
+
+    assert!(current.is_file());
+    let long_meta = backend
+        .get_object_metadata("legacy-bkt", &long_name)
+        .await
+        .unwrap();
+    assert_eq!(
+        long_meta.get("__legal_hold__").map(String::as_str),
+        Some("ON")
+    );
+    let digest_meta = backend
+        .get_object_metadata("legacy-bkt", &digest_name)
+        .await
+        .unwrap();
+    assert!(!digest_meta.contains_key("__legal_hold__"));
+}
+
+#[tokio::test]
+async fn test_legacy_hashed_sidecar_still_readable() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("legacy-read").await.unwrap();
+    let long_name = "s".repeat(240);
+    let digest_name = hex::encode(sha2::Sha256::digest(long_name.as_bytes()));
+    let mut meta = HashMap::new();
+    meta.insert("__legal_hold__".to_string(), "ON".to_string());
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(b"x".to_vec()));
+    backend
+        .put_object("legacy-read", &long_name, data, Some(meta))
+        .await
+        .unwrap();
+    let meta_root = backend.bucket_meta_root("legacy-read");
+    let current = meta_root.join(FsStorageBackend::sidecar_file_name(&long_name));
+    let legacy = meta_root.join(format!(
+        "{}{}{}",
+        SIDECAR_FILE_PREFIX, digest_name, SIDECAR_FILE_EXT
+    ));
+    std::fs::rename(&current, &legacy).unwrap();
+    backend.meta_read_cache.lock().clear();
+
+    let stored = backend
+        .get_object_metadata("legacy-read", &long_name)
+        .await
+        .unwrap();
+    assert_eq!(stored.get("__legal_hold__").map(String::as_str), Some("ON"));
+    assert!(current.is_file());
+    assert!(!legacy.exists());
+}

@@ -157,14 +157,34 @@ impl FsStorageBackend {
         if plain.len() <= SIDECAR_MAX_FILE_NAME_BYTES {
             return plain;
         }
-        let digest = hex::encode(sha2::Sha256::digest(entry_name.as_bytes()));
-        format!("{}{}{}", SIDECAR_FILE_PREFIX, digest, SIDECAR_FILE_EXT)
+        format!(
+            "{}{}{}",
+            SIDECAR_HASHED_FILE_PREFIX,
+            Self::sidecar_digest(entry_name),
+            SIDECAR_FILE_EXT
+        )
+    }
+
+    fn sidecar_digest(entry_name: &str) -> String {
+        hex::encode(sha2::Sha256::digest(entry_name.as_bytes()))
+    }
+
+    fn legacy_hashed_sidecar_file_name(entry_name: &str) -> String {
+        format!(
+            "{}{}{}",
+            SIDECAR_FILE_PREFIX,
+            Self::sidecar_digest(entry_name),
+            SIDECAR_FILE_EXT
+        )
     }
 
     pub(super) fn is_sidecar_file_name(name: &str) -> bool {
-        name.len() > SIDECAR_FILE_PREFIX.len() + SIDECAR_FILE_EXT.len()
-            && name.starts_with(SIDECAR_FILE_PREFIX)
-            && name.ends_with(SIDECAR_FILE_EXT)
+        name.ends_with(SIDECAR_FILE_EXT)
+            && [SIDECAR_FILE_PREFIX, SIDECAR_HASHED_FILE_PREFIX]
+                .iter()
+                .any(|prefix| {
+                    name.len() > prefix.len() + SIDECAR_FILE_EXT.len() && name.starts_with(prefix)
+                })
     }
 
     pub(super) fn sidecar_entry_name_from_file(
@@ -174,10 +194,69 @@ impl FsStorageBackend {
         if let Some(Value::String(name)) = entry.get(SIDECAR_ENTRY_NAME_FIELD) {
             return Some(name.clone());
         }
+        if file_name.starts_with(SIDECAR_HASHED_FILE_PREFIX) {
+            return None;
+        }
         file_name
             .strip_prefix(SIDECAR_FILE_PREFIX)?
             .strip_suffix(SIDECAR_FILE_EXT)
             .map(ToOwned::to_owned)
+    }
+
+    fn sidecar_recorded_entry_name(path: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let entry: HashMap<String, Value> = serde_json::from_str(&text).ok()?;
+        match entry.get(SIDECAR_ENTRY_NAME_FIELD) {
+            Some(Value::String(name)) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    fn relocate_sidecar_if_absent(&self, from: &Path, to: &Path) {
+        let lock = self.get_meta_index_lock(&to.to_string_lossy());
+        let _guard = lock.lock();
+        if to.exists() || !from.exists() {
+            return;
+        }
+        if let Err(err) = std::fs::rename(from, to) {
+            tracing::warn!(
+                "failed to relocate metadata sidecar {} to {}: {}",
+                from.display(),
+                to.display(),
+                err
+            );
+        }
+    }
+
+    fn reconcile_sidecar_collisions(&self, dir: &Path, entry_name: &str) {
+        let own_name = Self::sidecar_file_name(entry_name);
+        if own_name.starts_with(SIDECAR_HASHED_FILE_PREFIX) {
+            let own_path = dir.join(&own_name);
+            if own_path.exists() {
+                return;
+            }
+            let legacy_path = dir.join(Self::legacy_hashed_sidecar_file_name(entry_name));
+            if Self::sidecar_recorded_entry_name(&legacy_path).as_deref() == Some(entry_name) {
+                self.relocate_sidecar_if_absent(&legacy_path, &own_path);
+            }
+            return;
+        }
+        let is_digest_shaped =
+            entry_name.len() == 64 && entry_name.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_digest_shaped {
+            return;
+        }
+        let own_path = dir.join(&own_name);
+        let Some(recorded) = Self::sidecar_recorded_entry_name(&own_path) else {
+            return;
+        };
+        if recorded == entry_name {
+            return;
+        }
+        let target = dir.join(Self::sidecar_file_name(&recorded));
+        if target != own_path {
+            self.relocate_sidecar_if_absent(&own_path, &target);
+        }
     }
 
     pub(super) fn sidecar_file_for_key(&self, bucket_name: &str, key: &str) -> (PathBuf, String) {
@@ -186,6 +265,7 @@ impl FsStorageBackend {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.bucket_meta_root(bucket_name));
+        self.reconcile_sidecar_collisions(&dir, &entry_name);
         (dir.join(Self::sidecar_file_name(&entry_name)), entry_name)
     }
 
