@@ -1501,3 +1501,103 @@ async fn test_multipart_upload() {
     stream.read_to_end(&mut buf).await.unwrap();
     assert_eq!(buf, b"part1-datapart2-data");
 }
+
+async fn segmented_upload(backend: &FsStorageBackend, bucket: &str) -> (String, Vec<PartInfo>) {
+    backend.create_bucket(bucket).await.unwrap();
+    let upload_id = backend
+        .initiate_multipart(bucket, "obj.bin", None)
+        .await
+        .unwrap();
+    for (number, byte) in [(1u32, b'A'), (2u32, b'B')] {
+        let part: AsyncReadStream = Box::pin(std::io::Cursor::new(vec![byte; 3072]));
+        backend
+            .upload_part(bucket, &upload_id, number, part)
+            .await
+            .unwrap();
+    }
+    let parts = [1u32, 2u32]
+        .into_iter()
+        .map(|part_number| PartInfo {
+            part_number,
+            etag: String::new(),
+        })
+        .collect();
+    (upload_id, parts)
+}
+
+async fn assert_segmented_body_intact(backend: &FsStorageBackend, bucket: &str) {
+    let (_, mut stream) = backend.get_object(bucket, "obj.bin").await.unwrap();
+    let mut body = Vec::new();
+    stream.read_to_end(&mut body).await.unwrap();
+    let mut expected = vec![b'A'; 3072];
+    expected.extend_from_slice(&vec![b'B'; 3072]);
+    assert_eq!(body, expected);
+}
+
+#[tokio::test]
+async fn retried_segmented_complete_keeps_live_segments() {
+    let (_dir, backend) = create_test_backend();
+    let (upload_id, parts) = segmented_upload(&backend, "dup-mpu").await;
+
+    backend
+        .complete_multipart("dup-mpu", &upload_id, &parts)
+        .await
+        .unwrap();
+    assert!(backend
+        .complete_multipart("dup-mpu", &upload_id, &parts)
+        .await
+        .is_err());
+
+    assert!(backend
+        .segments_bucket_root("dup-mpu")
+        .join(&upload_id)
+        .is_dir());
+    assert_segmented_body_intact(&backend, "dup-mpu").await;
+}
+
+#[tokio::test]
+async fn concurrent_segmented_completes_keep_live_segments() {
+    let (_dir, backend) = create_test_backend();
+    let backend = std::sync::Arc::new(backend);
+    let (upload_id, parts) = segmented_upload(&backend, "race-mpu").await;
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let backend = backend.clone();
+        let upload_id = upload_id.clone();
+        let parts = parts.clone();
+        handles.push(tokio::spawn(async move {
+            backend
+                .complete_multipart("race-mpu", &upload_id, &parts)
+                .await
+        }));
+    }
+    let mut successes = 0;
+    for handle in handles {
+        if handle.await.unwrap().is_ok() {
+            successes += 1;
+        }
+    }
+    assert!(successes >= 1);
+    assert_segmented_body_intact(&backend, "race-mpu").await;
+}
+
+#[tokio::test]
+async fn upload_part_after_abort_does_not_resurrect_upload() {
+    let (_dir, backend) = create_test_backend();
+    let (upload_id, _) = segmented_upload(&backend, "abort-mpu").await;
+    backend
+        .abort_multipart("abort-mpu", &upload_id)
+        .await
+        .unwrap();
+
+    let part: AsyncReadStream = Box::pin(std::io::Cursor::new(vec![b'C'; 16]));
+    assert!(backend
+        .upload_part("abort-mpu", &upload_id, 3, part)
+        .await
+        .is_err());
+    let upload_dir = backend
+        .multipart_upload_dir("abort-mpu", &upload_id)
+        .unwrap();
+    assert!(!upload_dir.exists());
+}

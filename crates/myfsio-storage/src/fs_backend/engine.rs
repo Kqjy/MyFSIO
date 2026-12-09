@@ -1420,6 +1420,10 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             let lock_path = upload_dir.join(".manifest.lock");
             let lock = self.get_meta_index_lock(&lock_path.to_string_lossy());
             let _guard = lock.lock();
+            if !upload_dir.join(MANIFEST_FILE).is_file() {
+                let _ = std::fs::remove_file(&tmp_file);
+                return Err(StorageError::UploadNotFound(upload_id.to_string()));
+            }
             #[cfg(any(test, feature = "failpoints"))]
             if let Err(error) = crate::failpoints::hit(&self.root, "mpu:part-publish") {
                 let _ = std::fs::remove_file(&tmp_file);
@@ -1571,6 +1575,21 @@ impl crate::traits::StorageEngine for FsStorageBackend {
 
                 if segments_allowed && total_size >= crate::segments::SEGMENT_MIN_TOTAL {
                     let _guard = upload_lock.lock();
+                    if !upload_dir_owned.join(MANIFEST_FILE).is_file() {
+                        return Err(StorageError::UploadNotFound(segment_id.clone()));
+                    }
+                    for (part_info, expected) in part_infos.iter().zip(&part_sizes) {
+                        let part_file = upload_dir_owned
+                            .join(format!("part-{:05}.part", part_info.part_number));
+                        if let Ok(current) = std::fs::metadata(&part_file) {
+                            if current.len() != *expected {
+                                return Err(StorageError::PreconditionFailed(format!(
+                                    "Part {} changed while completing the multipart upload",
+                                    part_info.part_number
+                                )));
+                            }
+                        }
+                    }
                     std::fs::create_dir_all(&segment_dir).map_err(StorageError::Io)?;
                     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(part_infos.len());
                     let mut move_err: Option<std::io::Error> = None;
@@ -1722,7 +1741,14 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             Ok(())
         })?;
 
+        let upload_lock =
+            self.get_meta_index_lock(&upload_dir.join(".manifest.lock").to_string_lossy());
         run_blocking(|| {
+            let _upload_guard = upload_lock.lock();
+            if !upload_dir.join(MANIFEST_FILE).is_file() {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(StorageError::UploadNotFound(upload_id.to_string()));
+            }
             let result = {
                 let quota_lock = self.quota_lock_if_configured(bucket);
                 let _quota_guard = quota_lock.as_ref().map(|lock| lock.lock());

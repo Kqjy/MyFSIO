@@ -514,6 +514,9 @@ impl FsStorageBackend {
         options: &crate::traits::PutCommitOptions,
     ) -> StorageResult<ObjectMeta> {
         let etag = options.etag_override.clone().unwrap_or(etag);
+        let new_segments = metadata
+            .as_ref()
+            .and_then(|meta| meta.get(crate::segments::META_KEY_SEGMENTS).cloned());
         self.require_bucket(bucket_name)?;
         let bucket_root = self.bucket_path(bucket_name);
         if !self.verify_disk_casing(&self.object_live_path(bucket_name, key))? {
@@ -854,7 +857,9 @@ impl FsStorageBackend {
             }
         }
 
-        if let Some(seg_id) = release_old_segments {
+        if let Some(seg_id) =
+            release_old_segments.filter(|seg_id| Some(seg_id) != new_segments.as_ref())
+        {
             self.release_segment_dir(bucket_name, &seg_id);
         }
 

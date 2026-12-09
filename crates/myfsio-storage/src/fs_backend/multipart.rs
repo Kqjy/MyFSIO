@@ -522,6 +522,10 @@ impl FsStorageBackend {
             let lock_path = upload_dir.join(".manifest.lock");
             let lock = self.get_meta_index_lock(&lock_path.to_string_lossy());
             let _guard = lock.lock();
+            if !upload_dir.join(MANIFEST_FILE).is_file() {
+                let _ = std::fs::remove_file(&tmp_file);
+                return Err(StorageError::UploadNotFound(upload_id.to_string()));
+            }
             #[cfg(any(test, feature = "failpoints"))]
             if let Err(error) = crate::failpoints::hit(&self.root, "mpu:part-publish") {
                 let _ = std::fs::remove_file(&tmp_file);
