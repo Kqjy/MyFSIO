@@ -133,7 +133,13 @@ impl KmsService {
 
     async fn save(&self) -> Result<(), CryptoError> {
         let keys = self.keys.read().await;
-        let store = KmsStore { keys: keys.clone() };
+        self.persist(&keys)
+    }
+
+    fn persist(&self, keys: &[KmsKey]) -> Result<(), CryptoError> {
+        let store = KmsStore {
+            keys: keys.to_vec(),
+        };
         let json = serde_json::to_string_pretty(&store)
             .map_err(|e| CryptoError::EncryptionFailed(e.to_string()))?;
         myfsio_common::fs_util::atomic_write_secret_file(&self.keys_path, json.as_bytes())
@@ -163,8 +169,9 @@ impl KmsService {
             encrypted_key_material: encrypted,
         };
 
-        self.keys.write().await.push(kms_key.clone());
-        self.save().await?;
+        let mut keys = self.keys.write().await;
+        keys.push(kms_key.clone());
+        self.persist(&keys)?;
         Ok(kms_key)
     }
 
@@ -184,20 +191,21 @@ impl KmsService {
         let len_before = keys.len();
         keys.retain(|k| k.key_id != key_id && k.arn != key_id);
         let removed = keys.len() < len_before;
-        drop(keys);
         if removed {
-            self.save().await?;
+            self.persist(&keys)?;
         }
         Ok(removed)
     }
 
     pub async fn enable_key(&self, key_id: &str) -> Result<bool, CryptoError> {
         let mut keys = self.keys.write().await;
-        if let Some(key) = keys.iter_mut().find(|k| k.key_id == key_id) {
+        if let Some(key) = keys
+            .iter_mut()
+            .find(|k| k.key_id == key_id || k.arn == key_id)
+        {
             key.enabled = true;
             key.key_state = "Enabled".to_string();
-            drop(keys);
-            self.save().await?;
+            self.persist(&keys)?;
             Ok(true)
         } else {
             Ok(false)
@@ -206,11 +214,13 @@ impl KmsService {
 
     pub async fn disable_key(&self, key_id: &str) -> Result<bool, CryptoError> {
         let mut keys = self.keys.write().await;
-        if let Some(key) = keys.iter_mut().find(|k| k.key_id == key_id) {
+        if let Some(key) = keys
+            .iter_mut()
+            .find(|k| k.key_id == key_id || k.arn == key_id)
+        {
             key.enabled = false;
             key.key_state = "Disabled".to_string();
-            drop(keys);
-            self.save().await?;
+            self.persist(&keys)?;
             Ok(true)
         } else {
             Ok(false)
@@ -375,6 +385,37 @@ mod tests {
         kms.enable_key(&key.key_id).await.unwrap();
         let k = kms.get_key(&key.key_id).await.unwrap();
         assert!(k.enabled);
+    }
+
+    #[tokio::test]
+    async fn enable_disable_accept_arn() {
+        let dir = tempfile::tempdir().unwrap();
+        let kms = KmsService::new(dir.path()).await.unwrap();
+
+        let key = kms.create_key("by-arn").await.unwrap();
+        assert!(kms.disable_key(&key.arn).await.unwrap());
+        assert!(!kms.get_key(&key.key_id).await.unwrap().enabled);
+        assert!(kms.enable_key(&key.arn).await.unwrap());
+        assert!(kms.get_key(&key.key_id).await.unwrap().enabled);
+    }
+
+    #[tokio::test]
+    async fn concurrent_creates_are_all_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let kms = std::sync::Arc::new(KmsService::new(dir.path()).await.unwrap());
+
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let kms = kms.clone();
+                tokio::spawn(async move { kms.create_key(&format!("k{}", i)).await.unwrap() })
+            })
+            .collect();
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        let reloaded = KmsService::new(dir.path()).await.unwrap();
+        assert_eq!(reloaded.list_keys().await.len(), 16);
     }
 
     #[tokio::test]
