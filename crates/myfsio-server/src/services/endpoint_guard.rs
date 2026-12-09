@@ -1,11 +1,6 @@
 pub(crate) async fn guard_external_endpoint_async(endpoint: &str) -> Result<(), String> {
-    if let Err(reason) = guard_external_endpoint(endpoint) {
-        return Err(reason.to_string());
-    }
-    let (host, port) = match parse_endpoint_authority(endpoint) {
-        Some(v) => v,
-        None => return Err("could not parse endpoint authority".to_string()),
-    };
+    let (host, port) = parse_endpoint_authority(endpoint).map_err(|reason| reason.to_string())?;
+    check_host(&host).map_err(|reason| reason.to_string())?;
     if host.parse::<std::net::IpAddr>().is_ok() {
         return Ok(());
     }
@@ -25,7 +20,7 @@ pub(crate) async fn guard_external_endpoint_async(endpoint: &str) -> Result<(), 
         }
     };
     if resolved.is_empty() {
-        return Err(format!("hostname '{}' resolved to no addresses", host));
+        return Err(format!("hostname '{}' resolves to no addresses", host));
     }
     for sa in &resolved {
         if let Err(reason) = reject_internal_ip(sa.ip()) {
@@ -40,47 +35,7 @@ pub(crate) async fn guard_external_endpoint_async(endpoint: &str) -> Result<(), 
     Ok(())
 }
 
-fn parse_endpoint_authority(endpoint: &str) -> Option<(String, u16)> {
-    let trimmed = endpoint.trim();
-    let scheme_idx = trimmed.find("://")?;
-    let scheme = &trimmed[..scheme_idx];
-    let after_scheme = &trimmed[scheme_idx + 3..];
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(after_scheme);
-    let authority = authority
-        .rsplit_once('@')
-        .map(|(_, h)| h)
-        .unwrap_or(authority);
-    let default_port = if scheme.eq_ignore_ascii_case("https") {
-        443
-    } else {
-        80
-    };
-    if let Some(stripped) = authority.strip_prefix('[') {
-        let end = stripped.find(']')?;
-        let host = &stripped[..end];
-        let rest = &stripped[end + 1..];
-        let port = if let Some(p) = rest.strip_prefix(':') {
-            p.parse::<u16>().ok().unwrap_or(default_port)
-        } else {
-            default_port
-        };
-        return Some((host.to_string(), port));
-    }
-    if let Some((h, p)) = authority.rsplit_once(':') {
-        if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
-            if let Ok(port) = p.parse::<u16>() {
-                return Some((h.to_string(), port));
-            }
-        }
-    }
-    Some((authority.to_string(), default_port))
-}
-
-pub(crate) fn guard_external_endpoint(endpoint: &str) -> Result<(), &'static str> {
-    use std::net::IpAddr;
+fn parse_endpoint_authority(endpoint: &str) -> Result<(String, u16), &'static str> {
     let trimmed = endpoint.trim();
     if trimmed.is_empty() {
         return Err("empty endpoint");
@@ -89,30 +44,62 @@ pub(crate) fn guard_external_endpoint(endpoint: &str) -> Result<(), &'static str
         .find("://")
         .ok_or("missing scheme (use http:// or https://)")?;
     let scheme = &trimmed[..scheme_idx];
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
         return Err("only http and https schemes are allowed");
-    }
+    };
     let after_scheme = &trimmed[scheme_idx + 3..];
     let authority = after_scheme
-        .split(['/', '?', '#'])
+        .split(['/', '?', '#', '\\'])
         .next()
         .unwrap_or(after_scheme);
-    let host_part = if let Some(stripped) = authority.strip_prefix('[') {
+    if authority.contains('@') {
+        return Err("credentials in endpoint URL are not allowed");
+    }
+    if authority
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '%')
+    {
+        return Err("invalid characters in endpoint host");
+    }
+    let (host, port_str) = if let Some(stripped) = authority.strip_prefix('[') {
         let end = stripped.find(']').ok_or("malformed IPv6 host")?;
-        &stripped[..end]
+        let host = &stripped[..end];
+        let rest = &stripped[end + 1..];
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("malformed IPv6 host");
+        }
+        let port = match rest {
+            "" => None,
+            r => Some(r.strip_prefix(':').ok_or("malformed IPv6 host")?),
+        };
+        (host, port)
     } else {
-        authority
-            .rsplit_once('@')
-            .map(|(_, h)| h)
-            .unwrap_or(authority)
-            .split(':')
-            .next()
-            .unwrap_or(authority)
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
     };
-    if host_part.is_empty() {
+    if host.is_empty() {
         return Err("missing host");
     }
-    let lowered = host_part.to_ascii_lowercase();
+    let port = match port_str {
+        None | Some("") => default_port,
+        Some(p) => {
+            if !p.chars().all(|c| c.is_ascii_digit()) {
+                return Err("invalid port");
+            }
+            p.parse::<u16>().map_err(|_| "invalid port")?
+        }
+    };
+    Ok((host.to_string(), port))
+}
+
+fn check_host(host: &str) -> Result<(), &'static str> {
+    let lowered = host.trim_end_matches('.').to_ascii_lowercase();
     if matches!(
         lowered.as_str(),
         "localhost" | "ip6-localhost" | "ip6-loopback"
@@ -122,10 +109,25 @@ pub(crate) fn guard_external_endpoint(endpoint: &str) -> Result<(), &'static str
     if lowered.ends_with(".localhost") || lowered.ends_with(".local") {
         return Err("loopback or mDNS hostnames are not allowed");
     }
-    if let Ok(ip) = host_part.parse::<IpAddr>() {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return reject_internal_ip(ip);
     }
+    let numeric_label = |label: &str| {
+        label.chars().all(|c| c.is_ascii_digit())
+            || label
+                .strip_prefix("0x")
+                .is_some_and(|hex| hex.chars().all(|c| c.is_ascii_hexdigit()))
+    };
+    if lowered.split('.').all(numeric_label) {
+        return Err("non-canonical numeric hosts are not allowed");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+fn guard_external_endpoint(endpoint: &str) -> Result<(), &'static str> {
+    let (host, _) = parse_endpoint_authority(endpoint)?;
+    check_host(&host)
 }
 
 pub(crate) fn reject_internal_ip(ip: std::net::IpAddr) -> Result<(), &'static str> {
@@ -175,6 +177,18 @@ pub(crate) fn reject_internal_ip(ip: std::net::IpAddr) -> Result<(), &'static st
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return reject_internal_ip(IpAddr::V4(v4));
             }
+            if segs[..6].iter().all(|s| *s == 0) {
+                return Err("IPv4-compatible IPv6 addresses are not allowed");
+            }
+            if segs[..4].iter().all(|s| *s == 0) && segs[4] == 0xffff && segs[5] == 0 {
+                return Err("IPv4-translated IPv6 addresses are not allowed");
+            }
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                return Err("NAT64 (64:ff9b::/96) addresses are not allowed");
+            }
+            if segs[0] == 0x2002 {
+                return Err("6to4 (2002::/16) addresses are not allowed");
+            }
         }
     }
     Ok(())
@@ -223,6 +237,41 @@ mod tests {
     fn rejects_v4_mapped_internal_v6() {
         assert!(guard_external_endpoint("http://[::ffff:127.0.0.1]").is_err());
         assert!(guard_external_endpoint("http://[::ffff:10.0.0.1]").is_err());
+    }
+
+    #[test]
+    fn rejects_userinfo_and_embedded_v4_ranges() {
+        assert!(guard_external_endpoint("http://a@[::1]:5000/").is_err());
+        assert!(guard_external_endpoint("http://a@[::ffff:169.254.169.254]/").is_err());
+        assert!(guard_external_endpoint("http://user:pw@example.com/").is_err());
+        assert!(guard_external_endpoint("http://[::127.0.0.1]/").is_err());
+        assert!(guard_external_endpoint("http://[::ffff:0:a9fe:a9fe]/").is_err());
+        assert!(guard_external_endpoint("http://[64:ff9b::a9fe:a9fe]/").is_err());
+        assert!(guard_external_endpoint("http://[2002:7f00:1::]/").is_err());
+        assert!(guard_external_endpoint("http://2130706433/").is_err());
+        assert!(guard_external_endpoint("http://0x7f.1/").is_err());
+        assert!(guard_external_endpoint("http://localhost./").is_err());
+    }
+
+    #[tokio::test]
+    async fn async_guard_checks_ip_literals() {
+        use super::guard_external_endpoint_async;
+        assert!(guard_external_endpoint_async("http://a@[::1]:5000/")
+            .await
+            .is_err());
+        assert!(
+            guard_external_endpoint_async("http://a@[::ffff:169.254.169.254]/")
+                .await
+                .is_err()
+        );
+        assert!(
+            guard_external_endpoint_async("http://169.254.169.254/latest/meta-data/")
+                .await
+                .is_err()
+        );
+        assert!(guard_external_endpoint_async("http://192.0.2.10:9000/")
+            .await
+            .is_ok());
     }
 
     #[test]

@@ -462,6 +462,7 @@ impl PeerAdminClient {
             .connect_timeout(connect_timeout)
             .timeout(read_timeout)
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .dns_resolver(resolver)
             .build()
         {
