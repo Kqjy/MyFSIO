@@ -556,6 +556,15 @@ fn test_sidecar_names_reserved_in_validation() {
         None
     )
     .is_some());
+    for key in [".__myfsio_meta_h__x.json", "dir/.__myfsio_meta_h__x.json"] {
+        assert!(crate::validation::validate_object_key(
+            key,
+            DEFAULT_OBJECT_KEY_MAX_BYTES,
+            cfg!(windows),
+            None
+        )
+        .is_some());
+    }
 }
 
 #[tokio::test]
@@ -670,4 +679,137 @@ async fn test_legacy_hashed_sidecar_still_readable() {
     assert_eq!(stored.get("__legal_hold__").map(String::as_str), Some("ON"));
     assert!(current.is_file());
     assert!(!legacy.exists());
+}
+
+async fn put_compliance_locked_long_key(backend: &FsStorageBackend, bucket: &str, long_name: &str) {
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(b"locked".to_vec()));
+    backend
+        .put_object(bucket, long_name, data, None)
+        .await
+        .unwrap();
+    let retention = myfsio_common::object_lock::ObjectLockRetention {
+        mode: myfsio_common::object_lock::RetentionMode::COMPLIANCE,
+        retain_until_date: Utc::now() + chrono::Duration::days(10),
+    };
+    backend
+        .update_object_retention(bucket, long_name, None, &retention, false)
+        .await
+        .unwrap();
+}
+
+async fn assert_compliance_survives_digest_key_put(legacy_layout: bool) {
+    let (_dir, backend) = create_test_backend();
+    let bucket = if legacy_layout {
+        "lock-legacy"
+    } else {
+        "lock-new"
+    };
+    backend.create_bucket(bucket).await.unwrap();
+    let long_name = "c".repeat(240);
+    let digest_name = hex::encode(sha2::Sha256::digest(long_name.as_bytes()));
+    put_compliance_locked_long_key(&backend, bucket, &long_name).await;
+    if legacy_layout {
+        let meta_root = backend.bucket_meta_root(bucket);
+        std::fs::rename(
+            meta_root.join(FsStorageBackend::sidecar_file_name(&long_name)),
+            meta_root.join(format!(
+                "{}{}{}",
+                SIDECAR_FILE_PREFIX, digest_name, SIDECAR_FILE_EXT
+            )),
+        )
+        .unwrap();
+        backend.meta_read_cache.lock().clear();
+    }
+
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(b"plain".to_vec()));
+    backend
+        .put_object(bucket, &digest_name, data, None)
+        .await
+        .unwrap();
+    backend.meta_read_cache.lock().clear();
+
+    let err = backend
+        .delete_object_checked(bucket, &long_name, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::ObjectLocked(_)));
+    let metadata = backend
+        .get_object_metadata(bucket, &long_name)
+        .await
+        .unwrap();
+    assert!(myfsio_common::object_lock::get_object_retention(&metadata).is_some());
+    backend
+        .delete_object_checked(bucket, &digest_name, false)
+        .await
+        .unwrap();
+    backend.meta_read_cache.lock().clear();
+    let err = backend
+        .delete_object_checked(bucket, &long_name, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::ObjectLocked(_)));
+}
+
+#[tokio::test]
+async fn test_digest_key_put_keeps_compliance_lock_of_long_key() {
+    assert_compliance_survives_digest_key_put(false).await;
+}
+
+#[tokio::test]
+async fn test_digest_key_put_keeps_compliance_lock_of_legacy_long_key() {
+    assert_compliance_survives_digest_key_put(true).await;
+}
+
+#[tokio::test]
+async fn test_stale_foreign_legacy_sidecar_is_not_used_by_digest_key() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("stale-bkt").await.unwrap();
+    let long_name = "d".repeat(240);
+    let digest_name = hex::encode(sha2::Sha256::digest(long_name.as_bytes()));
+    put_compliance_locked_long_key(&backend, "stale-bkt", &long_name).await;
+    let meta_root = backend.bucket_meta_root("stale-bkt");
+    let current = meta_root.join(FsStorageBackend::sidecar_file_name(&long_name));
+    let legacy = meta_root.join(format!(
+        "{}{}{}",
+        SIDECAR_FILE_PREFIX, digest_name, SIDECAR_FILE_EXT
+    ));
+    std::fs::copy(&current, &legacy).unwrap();
+    backend.meta_read_cache.lock().clear();
+
+    let index_entry = backend.read_index_entry_sync("stale-bkt", &digest_name);
+    assert!(index_entry.is_none());
+    backend
+        .delete_metadata_sync("stale-bkt", &digest_name)
+        .unwrap();
+    assert!(legacy.is_file());
+    assert!(current.is_file());
+    let err = backend
+        .delete_object_checked("stale-bkt", &long_name, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::ObjectLocked(_)));
+}
+
+#[test]
+fn test_foreign_sidecar_without_owner_copy_blocks_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let long_name = "e".repeat(240);
+    let digest_name = hex::encode(sha2::Sha256::digest(long_name.as_bytes()));
+    let legacy = dir.path().join(format!(
+        "{}{}{}",
+        SIDECAR_FILE_PREFIX, digest_name, SIDECAR_FILE_EXT
+    ));
+    std::fs::write(
+        &legacy,
+        serde_json::json!({ SIDECAR_ENTRY_NAME_FIELD: long_name }).to_string(),
+    )
+    .unwrap();
+    assert!(FsStorageBackend::foreign_sidecar_blocks_write(&legacy, &digest_name).is_err());
+    std::fs::write(
+        dir.path()
+            .join(FsStorageBackend::sidecar_file_name(&long_name)),
+        "{}",
+    )
+    .unwrap();
+    assert!(FsStorageBackend::foreign_sidecar_blocks_write(&legacy, &digest_name).is_ok());
 }

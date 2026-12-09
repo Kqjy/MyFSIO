@@ -212,51 +212,130 @@ impl FsStorageBackend {
         }
     }
 
-    fn relocate_sidecar_if_absent(&self, from: &Path, to: &Path) {
-        let lock = self.get_meta_index_lock(&to.to_string_lossy());
-        let _guard = lock.lock();
-        if to.exists() || !from.exists() {
-            return;
-        }
-        if let Err(err) = std::fs::rename(from, to) {
-            tracing::warn!(
-                "failed to relocate metadata sidecar {} to {}: {}",
-                from.display(),
-                to.display(),
-                err
-            );
+    fn lock_sidecar_pair(&self, first: &Path, second: &Path) -> (Arc<Mutex<()>>, Arc<Mutex<()>>) {
+        let first_key = first.to_string_lossy().to_string();
+        let second_key = second.to_string_lossy().to_string();
+        if first_key <= second_key {
+            (
+                self.get_meta_index_lock(&first_key),
+                self.get_meta_index_lock(&second_key),
+            )
+        } else {
+            (
+                self.get_meta_index_lock(&second_key),
+                self.get_meta_index_lock(&first_key),
+            )
         }
     }
 
-    fn reconcile_sidecar_collisions(&self, dir: &Path, entry_name: &str) {
+    fn relocate_sidecar_if_absent(
+        &self,
+        from: &Path,
+        to: &Path,
+        expected_recorded: &str,
+    ) -> std::io::Result<()> {
+        let (outer, inner) = self.lock_sidecar_pair(from, to);
+        let _outer_guard = outer.lock();
+        let _inner_guard = inner.lock();
+        if to.exists() || !from.exists() {
+            return Ok(());
+        }
+        if Self::sidecar_recorded_entry_name(from).as_deref() != Some(expected_recorded) {
+            return Ok(());
+        }
+        std::fs::rename(from, to)?;
+        if let Some(parent) = to.parent() {
+            Self::fsync_dir(parent)?;
+        }
+        Ok(())
+    }
+
+    fn legacy_sidecar_owner_target(dir: &Path, own_name: &str, recorded: &str) -> Option<PathBuf> {
+        let target_name = Self::sidecar_file_name(recorded);
+        if !target_name.starts_with(SIDECAR_HASHED_FILE_PREFIX) {
+            return None;
+        }
+        if !Self::legacy_hashed_sidecar_file_name(recorded).eq_ignore_ascii_case(own_name) {
+            return None;
+        }
+        Some(dir.join(target_name))
+    }
+
+    fn reconcile_sidecar_collisions(&self, dir: &Path, entry_name: &str) -> std::io::Result<()> {
         let own_name = Self::sidecar_file_name(entry_name);
+        let own_path = dir.join(&own_name);
         if own_name.starts_with(SIDECAR_HASHED_FILE_PREFIX) {
-            let own_path = dir.join(&own_name);
             if own_path.exists() {
-                return;
+                return Ok(());
             }
             let legacy_path = dir.join(Self::legacy_hashed_sidecar_file_name(entry_name));
             if Self::sidecar_recorded_entry_name(&legacy_path).as_deref() == Some(entry_name) {
-                self.relocate_sidecar_if_absent(&legacy_path, &own_path);
+                self.relocate_sidecar_if_absent(&legacy_path, &own_path, entry_name)?;
             }
-            return;
+            return Ok(());
         }
-        let is_digest_shaped =
-            entry_name.len() == 64 && entry_name.bytes().all(|b| b.is_ascii_hexdigit());
-        if !is_digest_shaped {
-            return;
-        }
-        let own_path = dir.join(&own_name);
         let Some(recorded) = Self::sidecar_recorded_entry_name(&own_path) else {
-            return;
+            return Ok(());
         };
         if recorded == entry_name {
-            return;
+            return Ok(());
         }
-        let target = dir.join(Self::sidecar_file_name(&recorded));
-        if target != own_path {
-            self.relocate_sidecar_if_absent(&own_path, &target);
+        let Some(target) = Self::legacy_sidecar_owner_target(dir, &own_name, &recorded) else {
+            return Ok(());
+        };
+        self.relocate_sidecar_if_absent(&own_path, &target, &recorded)
+    }
+
+    pub(super) fn foreign_sidecar_blocks_write(
+        sidecar_path: &Path,
+        entry_name: &str,
+    ) -> std::io::Result<()> {
+        let Some(recorded) = Self::sidecar_recorded_entry_name(sidecar_path) else {
+            return Ok(());
+        };
+        if recorded == entry_name {
+            return Ok(());
         }
+        let dir = sidecar_path.parent().unwrap_or_else(|| Path::new(""));
+        let own_name = sidecar_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let owner_target = Self::legacy_sidecar_owner_target(dir, &own_name, &recorded);
+        if owner_target.as_deref().is_some_and(Path::exists) {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "refusing to overwrite metadata sidecar {} recorded for entry {:?}",
+                sidecar_path.display(),
+                recorded
+            ),
+        ))
+    }
+
+    pub(super) fn ensure_sidecar_writable(
+        &self,
+        sidecar_path: &Path,
+        entry_name: &str,
+    ) -> std::io::Result<()> {
+        if let Some(dir) = sidecar_path.parent() {
+            self.reconcile_sidecar_collisions(dir, entry_name)?;
+        }
+        Ok(())
+    }
+
+    fn legacy_hashed_sidecar_for(sidecar_path: &Path, entry_name: &str) -> Option<PathBuf> {
+        let file_name = sidecar_path.file_name()?.to_string_lossy();
+        if !file_name.starts_with(SIDECAR_HASHED_FILE_PREFIX) {
+            return None;
+        }
+        let legacy = sidecar_path
+            .parent()?
+            .join(Self::legacy_hashed_sidecar_file_name(entry_name));
+        (Self::sidecar_recorded_entry_name(&legacy).as_deref() == Some(entry_name))
+            .then_some(legacy)
     }
 
     pub(super) fn sidecar_file_for_key(&self, bucket_name: &str, key: &str) -> (PathBuf, String) {
@@ -265,7 +344,14 @@ impl FsStorageBackend {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.bucket_meta_root(bucket_name));
-        self.reconcile_sidecar_collisions(&dir, &entry_name);
+        if let Err(err) = self.reconcile_sidecar_collisions(&dir, &entry_name) {
+            tracing::warn!(
+                "failed to reconcile metadata sidecar for {}/{}: {}",
+                bucket_name,
+                key,
+                err
+            );
+        }
         (dir.join(Self::sidecar_file_name(&entry_name)), entry_name)
     }
 
@@ -314,8 +400,34 @@ impl FsStorageBackend {
             }
         }
 
-        let (sidecar_path, entry_name) = self.sidecar_file_for_key(bucket_name, key);
-        let result = if sidecar_path.exists() {
+        let (mut sidecar_path, entry_name) = self.sidecar_file_for_key(bucket_name, key);
+        if !sidecar_path.exists() {
+            if let Some(legacy) = Self::legacy_hashed_sidecar_for(&sidecar_path, &entry_name) {
+                sidecar_path = legacy;
+            }
+        }
+        let is_hashed_sidecar = sidecar_path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(SIDECAR_HASHED_FILE_PREFIX));
+        let foreign_owner = Self::sidecar_recorded_entry_name(&sidecar_path)
+            .filter(|recorded| recorded != &entry_name);
+        let result = if let Some(recorded) = foreign_owner {
+            if is_hashed_sidecar {
+                tracing::warn!(
+                    "metadata sidecar {} for {}/{} is recorded for {:?}; failing closed",
+                    sidecar_path.display(),
+                    bucket_name,
+                    key,
+                    recorded
+                );
+                Some(Self::corrupt_metadata_entry(format!(
+                    "metadata sidecar recorded for another entry: {}",
+                    recorded
+                )))
+            } else {
+                None
+            }
+        } else if sidecar_path.exists() {
             match std::fs::read_to_string(&sidecar_path)
                 .map_err(|e| e.to_string())
                 .and_then(|s| {
@@ -453,9 +565,32 @@ impl FsStorageBackend {
             Value::String(entry_name.to_string()),
         );
         let json_val = serde_json::to_value(&sidecar_entry).map_err(std::io::Error::other)?;
+        self.ensure_sidecar_writable(sidecar_path, entry_name)?;
         let lock = self.get_meta_index_lock(&sidecar_path.to_string_lossy());
         let _guard = lock.lock();
-        Self::atomic_write_json_sync(sidecar_path, &json_val, true)
+        Self::foreign_sidecar_blocks_write(sidecar_path, entry_name)?;
+        Self::atomic_write_json_sync(sidecar_path, &json_val, true)?;
+        drop(_guard);
+        self.remove_legacy_hashed_sidecar(sidecar_path, entry_name)
+    }
+
+    fn remove_legacy_hashed_sidecar(
+        &self,
+        sidecar_path: &Path,
+        entry_name: &str,
+    ) -> std::io::Result<()> {
+        let Some(legacy) = Self::legacy_hashed_sidecar_for(sidecar_path, entry_name) else {
+            return Ok(());
+        };
+        let lock = self.get_meta_index_lock(&legacy.to_string_lossy());
+        let _guard = lock.lock();
+        if Self::sidecar_recorded_entry_name(&legacy).as_deref() != Some(entry_name) {
+            return Ok(());
+        }
+        match std::fs::remove_file(&legacy) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+            _ => Ok(()),
+        }
     }
 
     pub(super) fn delete_index_entry_sync(
@@ -470,8 +605,13 @@ impl FsStorageBackend {
         if sidecar_path.exists() {
             let lock = self.get_meta_index_lock(&sidecar_path.to_string_lossy());
             let _guard = lock.lock();
-            std::fs::remove_file(&sidecar_path)?;
+            let foreign = Self::sidecar_recorded_entry_name(&sidecar_path)
+                .is_some_and(|recorded| recorded != entry_name);
+            if !foreign {
+                std::fs::remove_file(&sidecar_path)?;
+            }
         }
+        self.remove_legacy_hashed_sidecar(&sidecar_path, &entry_name)?;
         self.remove_index_entry_best_effort(&index_path, &entry_name);
 
         let cache_key = (bucket_name.to_string(), key.to_string());
@@ -673,18 +813,21 @@ impl FsStorageBackend {
         key: &str,
         staged_path: &Path,
     ) -> std::io::Result<()> {
-        let (sidecar_path, _) = self.sidecar_file_for_key(bucket_name, key);
+        let (sidecar_path, entry_name) = self.sidecar_file_for_key(bucket_name, key);
         if let Some(parent) = sidecar_path.parent() {
             Self::create_publish_dir_sync(parent)?;
         }
+        self.ensure_sidecar_writable(&sidecar_path, &entry_name)?;
         {
             let lock = self.get_meta_index_lock(&sidecar_path.to_string_lossy());
             let _guard = lock.lock();
+            Self::foreign_sidecar_blocks_write(&sidecar_path, &entry_name)?;
             self.publish_by_rename_sync(staged_path, &sidecar_path)?;
             if let Some(parent) = sidecar_path.parent() {
                 Self::fsync_dir(parent)?;
             }
         }
+        self.remove_legacy_hashed_sidecar(&sidecar_path, &entry_name)?;
         let old_meta = self
             .bucket_meta_root(bucket_name)
             .join(format!("{}.meta.json", key));

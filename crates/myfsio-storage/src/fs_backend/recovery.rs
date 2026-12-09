@@ -377,11 +377,13 @@ impl FsStorageBackend {
             let mut sidecar_entry = entry.clone();
             sidecar_entry.insert(
                 SIDECAR_ENTRY_NAME_FIELD.to_string(),
-                Value::String(entry_name),
+                Value::String(entry_name.clone()),
             );
             let json_val = serde_json::to_value(&sidecar_entry).map_err(std::io::Error::other)?;
+            self.ensure_sidecar_writable(&sidecar_path, &entry_name)?;
             let lock = self.get_meta_index_lock(&sidecar_path.to_string_lossy());
             let _guard = lock.lock();
+            Self::foreign_sidecar_blocks_write(&sidecar_path, &entry_name)?;
             Self::atomic_write_json_sync(&sidecar_path, &json_val, true)?;
         }
         let old_meta = self

@@ -8,7 +8,7 @@ use myfsio_storage::fs_backend::{
     is_multipart_etag, metadata_is_corrupted, FsStorageBackend, IntegrityQuarantineOutcome,
     META_KEY_CORRUPTED, META_KEY_CORRUPTION_DETAIL, META_KEY_CORRUPTION_LAST_RETRY_AT,
     META_KEY_CORRUPTION_RETRY_COUNT, META_KEY_PART_SIZES, SIDECAR_ENTRY_NAME_FIELD,
-    SIDECAR_FILE_EXT, SIDECAR_FILE_PREFIX,
+    SIDECAR_FILE_EXT, SIDECAR_FILE_PREFIX, SIDECAR_HASHED_FILE_PREFIX,
 };
 use myfsio_storage::traits::StorageEngine;
 use serde::{Deserialize, Serialize};
@@ -1261,11 +1261,23 @@ fn collect_index_entries(meta_root: &Path) -> HashMap<String, IndexEntryInfo> {
                     .join("/")
             };
 
-            if file_name.starts_with(SIDECAR_FILE_PREFIX) && file_name.ends_with(SIDECAR_FILE_EXT) {
-                let fallback_name = file_name
-                    .strip_prefix(SIDECAR_FILE_PREFIX)
-                    .and_then(|s| s.strip_suffix(SIDECAR_FILE_EXT))
-                    .map(str::to_string);
+            let is_plain_sidecar = file_name.len()
+                > SIDECAR_FILE_PREFIX.len() + SIDECAR_FILE_EXT.len()
+                && file_name.starts_with(SIDECAR_FILE_PREFIX)
+                && file_name.ends_with(SIDECAR_FILE_EXT);
+            let is_hashed_sidecar = file_name.len()
+                > SIDECAR_HASHED_FILE_PREFIX.len() + SIDECAR_FILE_EXT.len()
+                && file_name.starts_with(SIDECAR_HASHED_FILE_PREFIX)
+                && file_name.ends_with(SIDECAR_FILE_EXT);
+            if is_plain_sidecar || is_hashed_sidecar {
+                let fallback_name = if is_plain_sidecar {
+                    file_name
+                        .strip_prefix(SIDECAR_FILE_PREFIX)
+                        .and_then(|s| s.strip_suffix(SIDECAR_FILE_EXT))
+                        .map(str::to_string)
+                } else {
+                    None
+                };
                 let parsed: Option<Value> = std::fs::read_to_string(&path)
                     .ok()
                     .and_then(|c| serde_json::from_str(&c).ok());
@@ -2118,6 +2130,47 @@ mod tests {
             "no errors expected: {:?}",
             state.errors
         );
+    }
+
+    #[test]
+    fn scan_indexes_hashed_sidecars_for_long_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let bucket = "testbucket";
+        let bucket_path = root.join(bucket);
+        fs::create_dir_all(&bucket_path).unwrap();
+        let long_name = "h".repeat(240);
+        let body = b"long key body";
+        fs::write(bucket_path.join(&long_name), body).unwrap();
+
+        let meta_root = root
+            .join(SYSTEM_ROOT)
+            .join(SYSTEM_BUCKETS_DIR)
+            .join(bucket)
+            .join(BUCKET_META_DIR);
+        fs::create_dir_all(&meta_root).unwrap();
+        let digest = hex::encode(sha2::Sha256::digest(long_name.as_bytes()));
+        fs::write(
+            meta_root.join(format!(
+                "{}{}{}",
+                SIDECAR_HASHED_FILE_PREFIX, digest, SIDECAR_FILE_EXT
+            )),
+            json!({
+                SIDECAR_ENTRY_NAME_FIELD: long_name,
+                "metadata": { "__etag__": md5_hex(body) },
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let entries = collect_index_entries(&meta_root);
+        assert!(entries.contains_key(&long_name));
+        assert!(!entries.contains_key(&digest));
+
+        let state = scan_all_buckets(root, 10_000, 0);
+        assert_eq!(state.orphaned_objects, 0, "{:?}", state.issues);
+        assert_eq!(state.phantom_metadata, 0, "{:?}", state.issues);
+        assert_eq!(state.corrupted_objects, 0, "{:?}", state.issues);
     }
 
     #[test]
