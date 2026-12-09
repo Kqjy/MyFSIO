@@ -55,7 +55,8 @@ pub use bucket::{
 };
 use checksums::{
     apply_stored_checksum_headers, apply_upload_checksum_verification, aws_chunked_error_response,
-    bad_digest_response, checksum_mode_enabled, decode_aws_chunked_body, invalid_digest_response,
+    bad_digest_response, checksum_mode_enabled, decode_aws_chunked_body,
+    decode_aws_chunked_body_with_trailers, invalid_digest_response, merge_deferred_metadata,
     persist_additional_checksums,
 };
 pub use common::RelayContext;

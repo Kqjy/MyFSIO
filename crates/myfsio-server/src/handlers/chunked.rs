@@ -1,8 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+
+pub type TrailingChecksums = Arc<Mutex<HashMap<String, String>>>;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -137,6 +140,7 @@ pub struct AwsChunkedStream<S> {
     previous_signature: Option<String>,
     expected_chunk_signature: Option<String>,
     chunk_hasher: Sha256,
+    trailing_checksums: Option<TrailingChecksums>,
 }
 
 impl<S> AwsChunkedStream<S> {
@@ -145,11 +149,28 @@ impl<S> AwsChunkedStream<S> {
         Self::with_options(inner, BTreeSet::new(), None, true)
     }
 
+    #[cfg(test)]
     fn with_options(
         inner: S,
         declared_trailers: BTreeSet<String>,
         signing_context: Option<StreamingSigV4Context>,
         strict_signatures: bool,
+    ) -> Self {
+        Self::with_trailing_checksums(
+            inner,
+            declared_trailers,
+            signing_context,
+            strict_signatures,
+            None,
+        )
+    }
+
+    fn with_trailing_checksums(
+        inner: S,
+        declared_trailers: BTreeSet<String>,
+        signing_context: Option<StreamingSigV4Context>,
+        strict_signatures: bool,
+        trailing_checksums: Option<TrailingChecksums>,
     ) -> Self {
         let previous_signature = signing_context
             .as_ref()
@@ -168,6 +189,7 @@ impl<S> AwsChunkedStream<S> {
             previous_signature,
             expected_chunk_signature: None,
             chunk_hasher: Sha256::new(),
+            trailing_checksums,
         }
     }
 
@@ -336,59 +358,83 @@ impl<S> AwsChunkedStream<S> {
                 ));
             }
         }
-        let Some(context) = self.signing_context.as_ref() else {
-            return Ok(());
-        };
-        if context.payload_variant != StreamingPayloadVariant::SignedPayloadTrailer
-            || !self.strict_signatures
-        {
-            return Ok(());
+        if let Some(context) = self.signing_context.as_ref() {
+            if context.payload_variant == StreamingPayloadVariant::SignedPayloadTrailer
+                && self.strict_signatures
+            {
+                let provided = self
+                    .trailers
+                    .get("x-amz-trailer-signature")
+                    .ok_or_else(|| {
+                        stream_error(
+                            AwsChunkedErrorKind::SignatureDoesNotMatch,
+                            "Missing aws-chunked trailer signature",
+                        )
+                    })?;
+                if provided.len() != 64 || !provided.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(stream_error(
+                        AwsChunkedErrorKind::SignatureDoesNotMatch,
+                        "Invalid aws-chunked trailer signature",
+                    ));
+                }
+                let mut canonical = String::new();
+                for name in &self.declared_trailers {
+                    let value = self.trailers.get(name).expect("declared trailer checked");
+                    canonical.push_str(name);
+                    canonical.push(':');
+                    canonical.push_str(value);
+                    canonical.push('\n');
+                }
+                let previous = self.previous_signature.as_deref().ok_or_else(|| {
+                    stream_error(
+                        AwsChunkedErrorKind::SignatureDoesNotMatch,
+                        "Missing aws-chunked trailer signature chain",
+                    )
+                })?;
+                let string_to_sign = format!(
+                    "AWS4-HMAC-SHA256-TRAILER\n{}\n{}\n{}\n{}",
+                    context.timestamp,
+                    context.credential_scope,
+                    previous,
+                    myfsio_auth::sigv4::sha256_hex(canonical.as_bytes())
+                );
+                let calculated =
+                    myfsio_auth::sigv4::compute_signature(&context.signing_key, &string_to_sign);
+                if !myfsio_auth::sigv4::constant_time_compare(&calculated, provided) {
+                    return Err(stream_error(
+                        AwsChunkedErrorKind::SignatureDoesNotMatch,
+                        "The aws-chunked trailer signature does not match",
+                    ));
+                }
+            }
         }
-        let provided = self
-            .trailers
-            .get("x-amz-trailer-signature")
-            .ok_or_else(|| {
-                stream_error(
-                    AwsChunkedErrorKind::SignatureDoesNotMatch,
-                    "Missing aws-chunked trailer signature",
-                )
-            })?;
-        if provided.len() != 64 || !provided.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(stream_error(
-                AwsChunkedErrorKind::SignatureDoesNotMatch,
-                "Invalid aws-chunked trailer signature",
-            ));
-        }
-        let mut canonical = String::new();
-        for name in &self.declared_trailers {
-            let value = self.trailers.get(name).expect("declared trailer checked");
-            canonical.push_str(name);
-            canonical.push(':');
-            canonical.push_str(value);
-            canonical.push('\n');
-        }
-        let previous = self.previous_signature.as_deref().ok_or_else(|| {
-            stream_error(
-                AwsChunkedErrorKind::SignatureDoesNotMatch,
-                "Missing aws-chunked trailer signature chain",
-            )
-        })?;
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256-TRAILER\n{}\n{}\n{}\n{}",
-            context.timestamp,
-            context.credential_scope,
-            previous,
-            myfsio_auth::sigv4::sha256_hex(canonical.as_bytes())
-        );
-        let calculated =
-            myfsio_auth::sigv4::compute_signature(&context.signing_key, &string_to_sign);
-        if !myfsio_auth::sigv4::constant_time_compare(&calculated, provided) {
-            return Err(stream_error(
-                AwsChunkedErrorKind::SignatureDoesNotMatch,
-                "The aws-chunked trailer signature does not match",
-            ));
-        }
+        self.record_verified_checksums();
         Ok(())
+    }
+
+    fn record_verified_checksums(&self) {
+        let Some(sink) = self.trailing_checksums.as_ref() else {
+            return;
+        };
+        let Ok(mut map) = sink.lock() else {
+            return;
+        };
+        for name in &self.declared_trailers {
+            let Some(algo) = name.strip_prefix("x-amz-checksum-") else {
+                continue;
+            };
+            if !matches!(algo, "sha256" | "sha1" | "crc32" | "crc32c" | "crc64nvme") {
+                continue;
+            }
+            if let Some(value) = self.trailers.get(name) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    map.insert(format!("__checksum_{}__", algo), trimmed.to_string());
+                    map.entry("__checksum_algorithm__".to_string())
+                        .or_insert_with(|| algo.to_ascii_uppercase());
+                }
+            }
+        }
     }
 
     fn try_advance(&mut self, out: &mut ReadBuf<'_>) -> std::io::Result<bool> {
@@ -587,6 +633,16 @@ pub fn decode_body(
     signing_context: Option<StreamingSigV4Context>,
     strict_signatures: bool,
 ) -> Result<impl AsyncRead + Send + Unpin, AwsChunkedError> {
+    decode_body_with_trailers(body, headers, signing_context, strict_signatures, None)
+}
+
+pub fn decode_body_with_trailers(
+    body: axum::body::Body,
+    headers: &axum::http::HeaderMap,
+    signing_context: Option<StreamingSigV4Context>,
+    strict_signatures: bool,
+    trailing_checksums: Option<TrailingChecksums>,
+) -> Result<impl AsyncRead + Send + Unpin, AwsChunkedError> {
     use futures::TryStreamExt;
     let signed_streaming = headers
         .get("x-amz-content-sha256")
@@ -606,11 +662,12 @@ pub fn decode_body(
             .map_ok(|frame| frame.into_data().unwrap_or_default())
             .map_err(std::io::Error::other),
     );
-    Ok(AwsChunkedStream::with_options(
+    Ok(AwsChunkedStream::with_trailing_checksums(
         stream,
         declared_trailers(headers)?,
         signing_context,
         strict_signatures,
+        trailing_checksums,
     ))
 }
 
@@ -847,5 +904,49 @@ mod tests {
         let mut output = Vec::new();
         stream.read_to_end(&mut output).await.unwrap();
         assert_eq!(output, b"hello");
+    }
+
+    #[tokio::test]
+    async fn records_verified_trailing_checksums_only_on_success() {
+        let checksum = STANDARD.encode(
+            (crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, b"hello") as u32).to_be_bytes(),
+        );
+        let declared = BTreeSet::from(["x-amz-checksum-crc32c".to_string()]);
+        let payload = format!(
+            "5\r\nhello\r\n0\r\nx-amz-checksum-crc32c:{}\r\n\r\n",
+            checksum
+        );
+        let sink: TrailingChecksums = Arc::new(Mutex::new(HashMap::new()));
+        let mut stream = AwsChunkedStream::with_trailing_checksums(
+            Cursor::new(payload.into_bytes()),
+            declared.clone(),
+            None,
+            true,
+            Some(Arc::clone(&sink)),
+        );
+        let mut output = Vec::new();
+        stream.read_to_end(&mut output).await.unwrap();
+        assert_eq!(output, b"hello");
+        let captured = sink.lock().unwrap();
+        assert_eq!(
+            captured.get("__checksum_crc32c__").map(String::as_str),
+            Some(checksum.as_str())
+        );
+        assert_eq!(
+            captured.get("__checksum_algorithm__").map(String::as_str),
+            Some("CRC32C")
+        );
+
+        let bad_sink: TrailingChecksums = Arc::new(Mutex::new(HashMap::new()));
+        let bad_payload = "5\r\nhello\r\n0\r\nx-amz-checksum-crc32c:AAAAAA==\r\n\r\n";
+        let mut bad_stream = AwsChunkedStream::with_trailing_checksums(
+            Cursor::new(bad_payload.as_bytes()),
+            declared,
+            None,
+            true,
+            Some(Arc::clone(&bad_sink)),
+        );
+        assert!(bad_stream.read_to_end(&mut Vec::new()).await.is_err());
+        assert!(bad_sink.lock().unwrap().is_empty());
     }
 }

@@ -167,3 +167,39 @@ pub(super) fn decode_aws_chunked_body(
         .map(|stream| Box::pin(stream) as myfsio_storage::traits::AsyncReadStream)
         .map_err(|error| aws_chunked_error_response(&error))
 }
+
+pub(super) fn decode_aws_chunked_body_with_trailers(
+    body: Body,
+    headers: &HeaderMap,
+    signing_context: Option<crate::middleware::StreamingSigV4Context>,
+    strict_signatures: bool,
+) -> Result<
+    (
+        myfsio_storage::traits::AsyncReadStream,
+        chunked::TrailingChecksums,
+    ),
+    Response,
+> {
+    let trailing = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let stream = chunked::decode_body_with_trailers(
+        body,
+        headers,
+        signing_context,
+        strict_signatures,
+        Some(std::sync::Arc::clone(&trailing)),
+    )
+    .map(|stream| Box::pin(stream) as myfsio_storage::traits::AsyncReadStream)
+    .map_err(|error| aws_chunked_error_response(&error))?;
+    Ok((stream, trailing))
+}
+
+pub(super) fn merge_deferred_metadata(
+    deferred: &chunked::TrailingChecksums,
+    metadata: &mut HashMap<String, String>,
+) {
+    if let Ok(extra) = deferred.lock() {
+        for (k, v) in extra.iter() {
+            metadata.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+}

@@ -19500,3 +19500,141 @@ async fn test_percent_encoded_bucket_uses_bucket_cors_rules() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_aws_chunked_trailing_checksums_persist_to_metadata() {
+    use base64::Engine as _;
+
+    let checksum = base64::engine::general_purpose::STANDARD.encode(
+        (crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, b"hello") as u32).to_be_bytes(),
+    );
+    let chunked_body = format!(
+        "5\r\nhello\r\n0\r\nx-amz-checksum-crc32c:{}\r\n\r\n",
+        checksum
+    );
+
+    let (plain_app, _plain_tmp) = test_app();
+    let (enc_app, _enc_tmp) = test_app_encrypted().await;
+
+    for (app, bucket, extra_sse) in [
+        (plain_app, "chunked-persist-plain", false),
+        (enc_app, "chunked-persist-enc", true),
+    ] {
+        let create = app
+            .clone()
+            .oneshot(signed_request(
+                Method::PUT,
+                &format!("/{}", bucket),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(create.status(), StatusCode::OK);
+
+        let mut builder = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/{}/item.txt", bucket))
+            .header("x-access-key", TEST_ACCESS_KEY)
+            .header("x-secret-key", TEST_SECRET_KEY)
+            .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+            .header("x-amz-decoded-content-length", "5")
+            .header("content-encoding", "aws-chunked")
+            .header("x-amz-trailer", "x-amz-checksum-crc32c");
+        if extra_sse {
+            builder = builder.header("x-amz-server-side-encryption", "AES256");
+        }
+        let put = app
+            .clone()
+            .oneshot(builder.body(Body::from(chunked_body.clone())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK, "bucket={}", bucket);
+        assert_eq!(
+            put.headers()
+                .get("x-amz-checksum-crc32c")
+                .and_then(|v| v.to_str().ok()),
+            Some(checksum.as_str()),
+            "bucket={}",
+            bucket
+        );
+
+        let head = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri(format!("/{}/item.txt", bucket))
+                    .header("x-access-key", TEST_ACCESS_KEY)
+                    .header("x-secret-key", TEST_SECRET_KEY)
+                    .header("x-amz-checksum-mode", "ENABLED")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK, "bucket={}", bucket);
+        assert_eq!(
+            head.headers()
+                .get("x-amz-checksum-crc32c")
+                .and_then(|v| v.to_str().ok()),
+            Some(checksum.as_str()),
+            "bucket={}",
+            bucket
+        );
+
+        let get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/{}/item.txt", bucket))
+                    .header("x-access-key", TEST_ACCESS_KEY)
+                    .header("x-secret-key", TEST_SECRET_KEY)
+                    .header("x-amz-checksum-mode", "ENABLED")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get.status(), StatusCode::OK, "bucket={}", bucket);
+        assert_eq!(
+            get.headers()
+                .get("x-amz-checksum-crc32c")
+                .and_then(|v| v.to_str().ok()),
+            Some(checksum.as_str()),
+            "bucket={}",
+            bucket
+        );
+
+        let attrs = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/{}/item.txt?attributes", bucket))
+                    .header("x-access-key", TEST_ACCESS_KEY)
+                    .header("x-secret-key", TEST_SECRET_KEY)
+                    .header("x-amz-object-attributes", "Checksum")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(attrs.status(), StatusCode::OK, "bucket={}", bucket);
+        let attrs_body = String::from_utf8(
+            attrs
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            attrs_body.contains(&format!("<ChecksumCRC32C>{}</ChecksumCRC32C>", checksum)),
+            "bucket={} body={}",
+            bucket,
+            attrs_body
+        );
+    }
+}

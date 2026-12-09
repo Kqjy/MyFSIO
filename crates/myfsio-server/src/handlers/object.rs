@@ -220,20 +220,26 @@ pub async fn put_object(
 
     let aws_chunked = is_aws_chunked(&headers);
     let declared_len = declared_body_length(&headers, aws_chunked);
-    let raw: myfsio_storage::traits::AsyncReadStream = if aws_chunked {
-        match decode_aws_chunked_body(
+    let (raw, trailing_checksums): (
+        myfsio_storage::traits::AsyncReadStream,
+        Option<chunked::TrailingChecksums>,
+    ) = if aws_chunked {
+        match decode_aws_chunked_body_with_trailers(
             body,
             &headers,
             streaming_sigv4.map(|context| context.0),
             state.config.strict_streaming_sigv4,
         ) {
-            Ok(stream) => stream,
+            Ok((stream, trailing)) => (stream, Some(trailing)),
             Err(response) => return response,
         }
     } else {
-        Box::pin(tokio_util::io::StreamReader::new(
-            body.into_data_stream().map_err(std::io::Error::other),
-        ))
+        (
+            Box::pin(tokio_util::io::StreamReader::new(
+                body.into_data_stream().map_err(std::io::Error::other),
+            )),
+            None,
+        )
     };
     let raw = match apply_upload_checksum_verification(
         enforce_declared_length(raw, declared_len),
@@ -285,6 +291,9 @@ pub async fn put_object(
             }
         };
         let mut full_meta = metadata;
+        if let Some(ref trailing) = trailing_checksums {
+            merge_deferred_metadata(trailing, &mut full_meta);
+        }
         for (k, v) in outcome.metadata.to_metadata_map() {
             full_meta.insert(k, v);
         }
@@ -347,11 +356,12 @@ pub async fn put_object(
 
     match state
         .storage
-        .put_object_with_commit_sized(
+        .put_object_with_deferred_metadata(
             &bucket,
             &key,
             boxed,
             Some(metadata),
+            trailing_checksums,
             commit_options,
             declared_len,
         )

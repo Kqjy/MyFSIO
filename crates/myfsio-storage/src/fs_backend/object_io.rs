@@ -351,6 +351,29 @@ impl FsStorageBackend {
         options: crate::traits::PutCommitOptions,
         expected_size: Option<u64>,
     ) -> StorageResult<ObjectMeta> {
+        self.put_object_with_deferred_metadata(
+            bucket,
+            key,
+            stream,
+            metadata,
+            None,
+            options,
+            expected_size,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_object_with_deferred_metadata(
+        &self,
+        bucket: &str,
+        key: &str,
+        stream: crate::traits::AsyncReadStream,
+        metadata: Option<HashMap<String, String>>,
+        deferred_metadata: Option<std::sync::Arc<std::sync::Mutex<HashMap<String, String>>>>,
+        options: crate::traits::PutCommitOptions,
+        expected_size: Option<u64>,
+    ) -> StorageResult<ObjectMeta> {
         self.validate_key(key)?;
 
         let tmp_dir = self.tmp_dir();
@@ -411,6 +434,18 @@ impl FsStorageBackend {
                 return Err(StorageError::Io(std::io::Error::other(join_err)));
             }
         };
+
+        let mut metadata = metadata;
+        if let Some(deferred) = deferred_metadata {
+            if let Ok(extra) = deferred.lock() {
+                if !extra.is_empty() {
+                    let map = metadata.get_or_insert_with(HashMap::new);
+                    for (k, v) in extra.iter() {
+                        map.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+        }
 
         let result = run_blocking(|| {
             let quota_lock = self.quota_lock_if_configured(bucket);
