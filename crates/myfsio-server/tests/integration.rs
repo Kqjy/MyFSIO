@@ -18399,6 +18399,7 @@ fn escalation_iam() -> serde_json::Value {
             user("u-bob", "BOB_KEY", serde_json::json!([])),
             user("u-carol", "CAROL_KEY", serde_json::json!([{"bucket": "docs", "actions": ["read", "list"], "effect": "Deny"}])),
             user("u-dave", "DAVE_KEY", serde_json::json!([{"bucket": "docs", "actions": ["*"], "prefix": "public/"}])),
+            user("u-erin", "ERIN_KEY", serde_json::json!([{"bucket": "*", "actions": ["s3:ListAllMyBuckets"], "effect": "Deny"}])),
         ]
     })
 }
@@ -18417,6 +18418,21 @@ fn request_as(key: &str, method: Method, uri: &str, headers: &[(&str, &str)]) ->
         builder = builder.header(*name, *value);
     }
     builder.body(Body::empty()).unwrap()
+}
+
+async fn status_with_body_as(
+    app: &axum::Router,
+    key: &str,
+    method: Method,
+    uri: &str,
+    body: &str,
+) -> StatusCode {
+    let (parts, _) = request_as(key, method, uri, &[]).into_parts();
+    app.clone()
+        .oneshot(Request::from_parts(parts, Body::from(body.to_string())))
+        .await
+        .unwrap()
+        .status()
 }
 
 async fn status_as(
@@ -18505,6 +18521,75 @@ async fn explicit_iam_deny_beats_bucket_acl() {
 }
 
 #[tokio::test]
+async fn explicit_iam_deny_beats_bucket_policy_allow() {
+    let (app, _tmp) = test_app_with_iam(escalation_iam());
+    assert_eq!(
+        status_as(&app, TEST_ACCESS_KEY, Method::PUT, "/docs", &[]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(&app, TEST_ACCESS_KEY, Method::PUT, "/docs/a.txt", &[]).await,
+        StatusCode::OK
+    );
+    let policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": "s3:*",
+            "Resource": ["arn:aws:s3:::docs", "arn:aws:s3:::docs/*"]
+        }]
+    })
+    .to_string();
+    let status =
+        status_with_body_as(&app, TEST_ACCESS_KEY, Method::PUT, "/docs?policy", &policy).await;
+    assert!(status.is_success(), "put policy: {}", status);
+    assert_eq!(
+        status_as(&app, "BOB_KEY", Method::GET, "/docs/a.txt", &[]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(&app, "CAROL_KEY", Method::GET, "/docs/a.txt", &[]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status_as(&app, "CAROL_KEY", Method::GET, "/docs", &[]).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn explicit_iam_deny_on_list_all_my_buckets_hides_acl_buckets() {
+    let (app, _tmp) = test_app_with_iam(escalation_iam());
+    assert_eq!(
+        status_as(&app, TEST_ACCESS_KEY, Method::PUT, "/docs", &[]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(
+            &app,
+            TEST_ACCESS_KEY,
+            Method::PUT,
+            "/docs?acl",
+            &[("x-amz-acl", "authenticated-read")]
+        )
+        .await,
+        StatusCode::OK
+    );
+    let resp = app
+        .clone()
+        .oneshot(request_as("BOB_KEY", Method::GET, "/", &[]))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("<Name>docs</Name>"));
+    assert_eq!(
+        status_as(&app, "ERIN_KEY", Method::GET, "/", &[]).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn prefix_scoped_allow_cannot_manage_bucket() {
     let (app, _tmp) = test_app_with_iam(escalation_iam());
     assert_eq!(
@@ -18526,6 +18611,27 @@ async fn prefix_scoped_allow_cannot_manage_bucket() {
             Method::PUT,
             "/docs?acl",
             &[("x-amz-acl", "public-read-write")]
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    let escape_policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": "s3:*",
+            "Resource": ["arn:aws:s3:::docs/*"]
+        }]
+    })
+    .to_string();
+    assert_eq!(
+        status_with_body_as(
+            &app,
+            "DAVE_KEY",
+            Method::PUT,
+            "/docs?policy",
+            &escape_policy
         )
         .await,
         StatusCode::FORBIDDEN

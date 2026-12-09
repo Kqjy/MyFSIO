@@ -835,17 +835,18 @@ async fn authorize_request(
     }
     if path == "/" {
         if let Some(principal) = principal {
-            if state.iam.authorize_with_context(
+            let decision = state.iam.decide_with_context(
                 principal,
                 None,
                 "list",
                 Some("s3:ListAllMyBuckets"),
                 None,
                 ctx,
-            ) {
+            );
+            if decision == IamDecision::Allow {
                 return Ok(());
             }
-            if *method == Method::GET {
+            if decision == IamDecision::ImplicitDeny && *method == Method::GET {
                 return Ok(());
             }
             return Err(S3Error::new(S3ErrorCode::AccessDenied, "Access denied"));

@@ -916,6 +916,12 @@ impl IamService {
             if !action_matches(&policy.actions, &normalized_action, requested_s3_action) {
                 continue;
             }
+            if !policy.is_deny()
+                && policy.has_scoped_prefix()
+                && !is_prefix_scopable_bucket_action(&normalized_action)
+            {
+                continue;
+            }
             if !statement_condition_applies(policy, ctx) {
                 continue;
             }
@@ -2722,5 +2728,6 @@ mod tests {
             decide(&svc, &principal, None, "system:gc_run", None, None),
             IamDecision::ImplicitDeny
         );
+        assert!(!svc.authorize_any_bucket(&principal, "create_bucket", Some("s3:CreateBucket")));
     }
 }

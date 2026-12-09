@@ -36,7 +36,7 @@ async fn visible_buckets(
         return Vec::new();
     };
     let ctx = crate::middleware::current_request_context(Some(principal));
-    if state.iam.authorize_with_context(
+    match state.iam.decide_with_context(
         principal,
         None,
         "list",
@@ -44,7 +44,9 @@ async fn visible_buckets(
         None,
         &ctx,
     ) {
-        return buckets;
+        myfsio_auth::iam::IamDecision::Allow => return buckets,
+        myfsio_auth::iam::IamDecision::ExplicitDeny => return Vec::new(),
+        myfsio_auth::iam::IamDecision::ImplicitDeny => {}
     }
     let mut visible = Vec::new();
     for bucket in buckets {
