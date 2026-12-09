@@ -2134,7 +2134,10 @@ mod tests {
             .join(SYSTEM_BUCKETS_DIR)
             .join(bucket)
             .join(BUCKET_META_DIR);
-        write_index(&meta_root.join("folder"), &[(DIR_MARKER_FILE, &md5_hex(b""))]);
+        write_index(
+            &meta_root.join("folder"),
+            &[(DIR_MARKER_FILE, &md5_hex(b""))],
+        );
 
         let state = scan_all_buckets(root, 10_000, 0);
 

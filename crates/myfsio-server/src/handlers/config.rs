@@ -388,7 +388,10 @@ fn render_encryption_xml(value: &serde_json::Value) -> String {
     );
     xml.push_str(&format!("<SSEAlgorithm>{}</SSEAlgorithm>", algorithm));
     if let Some(key) = kms_key_id {
-        xml.push_str(&format!("<KMSMasterKeyID>{}</KMSMasterKeyID>", key));
+        xml.push_str(&format!(
+            "<KMSMasterKeyID>{}</KMSMasterKeyID>",
+            super::xml_escape(&key)
+        ));
     }
     xml.push_str(
         "</ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>",
@@ -1036,15 +1039,7 @@ pub async fn put_acl(state: &AppState, bucket: &str, headers: &HeaderMap, body: 
     };
     let body_str = String::from_utf8_lossy(&body_bytes).to_string();
 
-    let Some(acl_request) = acl_request else {
-        let value = serde_json::Value::String(body_str);
-        return mutate_bucket_config(state, bucket, StatusCode::OK, move |config| {
-            config.acl = Some(value);
-        })
-        .await;
-    };
-
-    if !body_str.trim().is_empty() {
+    if acl_request.is_some() && !body_str.trim().is_empty() {
         return xml_error_response(S3Error::new(
             S3ErrorCode::InvalidRequest,
             "Specifying both Canned ACLs and Header Grants is not allowed",
@@ -1059,6 +1054,19 @@ pub async fn put_acl(state: &AppState, bucket: &str, headers: &HeaderMap, body: 
             .map(|acl| acl.owner)
             .unwrap_or_else(|| default_owner_for(state)),
         Err(e) => return storage_err(e),
+    };
+
+    let Some(acl_request) = acl_request else {
+        let Some(parsed) = acl_from_xml_strict(body_str.trim()) else {
+            return xml_error_response(S3Error::from_code(S3ErrorCode::MalformedACLError));
+        };
+        if parsed.owner != owner {
+            return xml_error_response(S3Error::new(
+                S3ErrorCode::AccessDenied,
+                "The Owner ID in the ACL does not match the existing bucket owner",
+            ));
+        }
+        return set_bucket_acl(state, bucket, &parsed).await;
     };
 
     set_bucket_acl(state, bucket, &acl_request.into_acl(&owner)).await
@@ -2314,8 +2322,8 @@ mod tests {
 }
 
 fn parse_tagging_xml(xml: &str) -> Result<Vec<myfsio_common::types::Tag>, String> {
-    let doc = roxmltree::Document::parse(xml)
-        .map_err(|err| format!("Malformed tagging XML: {}", err))?;
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|err| format!("Malformed tagging XML: {}", err))?;
     if doc.root_element().tag_name().name() != "Tagging" {
         return Err("Malformed tagging XML: root element must be Tagging".to_string());
     }

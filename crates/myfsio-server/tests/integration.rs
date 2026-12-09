@@ -18656,3 +18656,107 @@ async fn prefix_scoped_allow_cannot_manage_bucket() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn test_delete_objects_verifies_content_md5() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use md5::{Digest, Md5};
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/md5-delete", Body::empty()))
+        .await
+        .unwrap();
+    let xml = r#"<Delete><Object><Key>a.txt</Key></Object></Delete>"#;
+    let send = |md5: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/md5-delete?delete")
+            .header("x-access-key", TEST_ACCESS_KEY)
+            .header("x-secret-key", TEST_SECRET_KEY)
+            .header("content-md5", md5)
+            .body(Body::from(xml))
+            .unwrap()
+    };
+
+    let resp = app.clone().oneshot(send("!!notbase64")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = app.clone().oneshot(send("AAAA")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = app
+        .clone()
+        .oneshot(send("AAAAAAAAAAAAAAAAAAAAAA=="))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("BadDigest"));
+
+    let good = B64.encode(Md5::digest(xml.as_bytes()));
+    let resp = app.oneshot(send(&good)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_put_bucket_acl_validates_xml_body_and_owner() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/acl-strict", Body::empty()))
+        .await
+        .unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/acl-strict?acl",
+            Body::from("not an acl"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let current = app
+        .clone()
+        .oneshot(signed_request(Method::GET, "/acl-strict?acl", Body::empty()))
+        .await
+        .unwrap();
+    let current = String::from_utf8(
+        current
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+
+    let start = current.find("<Owner><ID>").unwrap() + "<Owner><ID>".len();
+    let end = start + current[start..].find("</ID>").unwrap();
+    let owner_id = current[start..end].to_string();
+    let foreign = current.replacen(
+        &format!("<Owner><ID>{}</ID>", owner_id),
+        "<Owner><ID>someone-else</ID>",
+        1,
+    );
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/acl-strict?acl",
+            Body::from(foreign),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = app
+        .oneshot(signed_request(
+            Method::PUT,
+            "/acl-strict?acl",
+            Body::from(current),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
