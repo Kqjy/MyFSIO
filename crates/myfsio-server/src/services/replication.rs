@@ -2337,8 +2337,8 @@ impl ReplicationManager {
             &failure.action,
             &entry.identity,
         )
-        .await;
-        true
+        .await
+            != ReplicateOutcome::Failed
     }
 
     pub async fn retry_all(self: Arc<Self>, bucket: &str) -> RetryAllResult {
