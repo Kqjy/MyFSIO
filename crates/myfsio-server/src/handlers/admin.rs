@@ -1507,10 +1507,7 @@ pub async fn gc_history(
         return err;
     }
     match &state.gc {
-        Some(gc) => json_response(
-            StatusCode::OK,
-            serde_json::json!({"executions": gc.history().await}),
-        ),
+        Some(gc) => json_response(StatusCode::OK, gc.history().await),
         None => json_response(StatusCode::OK, serde_json::json!({"executions": []})),
     }
 }
@@ -1577,10 +1574,7 @@ pub async fn integrity_history(
         return err;
     }
     match &state.integrity {
-        Some(checker) => json_response(
-            StatusCode::OK,
-            serde_json::json!({"executions": checker.history().await}),
-        ),
+        Some(checker) => json_response(StatusCode::OK, checker.history().await),
         None => json_response(StatusCode::OK, serde_json::json!({"executions": []})),
     }
 }

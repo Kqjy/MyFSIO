@@ -19021,3 +19021,41 @@ async fn test_put_logging_target_authz_uses_target_prefix() {
         );
     }
 }
+
+#[tokio::test]
+async fn admin_history_endpoints_return_a_flat_executions_array() {
+    let (app, _tmp) = test_app_with_iam_and(
+        serde_json::json!({
+            "version": 2,
+            "users": [{
+                "user_id": "u-test1234",
+                "display_name": "admin",
+                "enabled": true,
+                "access_keys": [{
+                    "access_key": TEST_ACCESS_KEY,
+                    "secret_key": TEST_SECRET_KEY,
+                    "status": "active"
+                }],
+                "policies": [{"bucket": "*", "actions": ["*"], "prefix": "*"}]
+            }]
+        }),
+        |config| {
+            config.gc_enabled = true;
+            config.integrity_enabled = true;
+        },
+    );
+
+    for uri in [
+        "/myfsio/admin/gc/history",
+        "/myfsio/admin/integrity/history",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(signed_request(Method::GET, uri, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{}", uri);
+        let body = response_json(resp).await;
+        assert!(body["executions"].is_array(), "{}: {}", uri, body);
+    }
+}
