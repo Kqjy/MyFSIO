@@ -1294,11 +1294,7 @@ fn collect_index_entries(meta_root: &Path) -> HashMap<String, IndexEntryInfo> {
                         (entry_name, entry_val)
                     }
                 };
-                let full_key = if dir_prefix.is_empty() {
-                    entry_name.clone()
-                } else {
-                    format!("{}/{}", dir_prefix, entry_name)
-                };
+                let full_key = join_meta_key(&dir_prefix, &entry_name);
                 sidecar_keys.insert(full_key.clone());
                 out.insert(
                     full_key,
@@ -1319,11 +1315,7 @@ fn collect_index_entries(meta_root: &Path) -> HashMap<String, IndexEntryInfo> {
                 };
 
                 for (key_name, entry_val) in index_data {
-                    let full_key = if dir_prefix.is_empty() {
-                        key_name.clone()
-                    } else {
-                        format!("{}/{}", dir_prefix, key_name)
-                    };
+                    let full_key = join_meta_key(&dir_prefix, &key_name);
                     if sidecar_keys.contains(&full_key) {
                         continue;
                     }
@@ -1365,6 +1357,16 @@ fn collect_index_entries(meta_root: &Path) -> HashMap<String, IndexEntryInfo> {
         }
     }
     out
+}
+
+fn join_meta_key(dir_prefix: &str, entry_name: &str) -> String {
+    if dir_prefix.is_empty() {
+        entry_name.to_string()
+    } else if entry_name == DIR_MARKER_FILE {
+        format!("{}/", dir_prefix)
+    } else {
+        format!("{}/{}", dir_prefix, entry_name)
+    }
 }
 
 fn resolve_data_path(bucket_path: &Path, full_key: &str) -> Result<PathBuf, String> {
@@ -1929,6 +1931,16 @@ fn manifest_is_delete_marker(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn join_meta_key_maps_dir_marker_to_folder_key() {
+        assert_eq!(
+            super::join_meta_key("folder", super::DIR_MARKER_FILE),
+            "folder/"
+        );
+        assert_eq!(super::join_meta_key("a/b", "c.txt"), "a/b/c.txt");
+        assert_eq!(super::join_meta_key("", "c.txt"), "c.txt");
+    }
+
     use super::*;
     use std::fs;
 
