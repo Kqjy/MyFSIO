@@ -534,12 +534,29 @@ pub(super) async fn delete_objects_handler(
     peer_marker: Option<&crate::middleware::ReplicationPeerRequest>,
     principal: Option<&myfsio_common::types::Principal>,
     bypass_requested: bool,
+    headers: &HeaderMap,
     body: Body,
 ) -> Response {
+    let expected_md5 = match super::checksums::base64_header_bytes(headers, "content-md5") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     let body_bytes = match collect_body_limited(body, BULK_XML_BODY_LIMIT).await {
         Ok(bytes) => bytes,
         Err(response) => return response,
     };
+    if let Some(expected) = expected_md5 {
+        if expected.len() != 16 {
+            return super::checksums::invalid_digest_response(
+                "The Content-MD5 you specified is not a valid 16-byte MD5 digest",
+            );
+        }
+        if <md5::Md5 as md5::Digest>::digest(&body_bytes).as_slice() != expected.as_slice() {
+            return super::checksums::bad_digest_response(
+                "The Content-MD5 you specified did not match what we received",
+            );
+        }
+    }
 
     let xml_str = String::from_utf8_lossy(&body_bytes);
     let parsed = match myfsio_xml::request::parse_delete_objects(&xml_str) {

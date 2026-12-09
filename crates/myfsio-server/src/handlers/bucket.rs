@@ -786,6 +786,7 @@ pub async fn post_bucket(
                 peer_marker,
                 principal_ref,
                 bypass_governance_header(&headers),
+                &headers,
                 body,
             )
             .await;
