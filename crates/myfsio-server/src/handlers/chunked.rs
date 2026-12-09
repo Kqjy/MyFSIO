@@ -927,15 +927,17 @@ mod tests {
         let mut output = Vec::new();
         stream.read_to_end(&mut output).await.unwrap();
         assert_eq!(output, b"hello");
-        let captured = sink.lock().unwrap();
-        assert_eq!(
-            captured.get("__checksum_crc32c__").map(String::as_str),
-            Some(checksum.as_str())
-        );
-        assert_eq!(
-            captured.get("__checksum_algorithm__").map(String::as_str),
-            Some("CRC32C")
-        );
+        {
+            let captured = sink.lock().unwrap();
+            assert_eq!(
+                captured.get("__checksum_crc32c__").map(String::as_str),
+                Some(checksum.as_str())
+            );
+            assert_eq!(
+                captured.get("__checksum_algorithm__").map(String::as_str),
+                Some("CRC32C")
+            );
+        }
 
         let bad_sink: TrailingChecksums = Arc::new(Mutex::new(HashMap::new()));
         let bad_payload = "5\r\nhello\r\n0\r\nx-amz-checksum-crc32c:AAAAAA==\r\n\r\n";
