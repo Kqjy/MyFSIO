@@ -19059,3 +19059,140 @@ async fn admin_history_endpoints_return_a_flat_executions_array() {
         assert!(body["executions"].is_array(), "{}: {}", uri, body);
     }
 }
+
+#[tokio::test]
+async fn test_policy_deny_not_bypassed_by_encoded_key_separators() {
+    let (app, _tmp) = test_app_with_iam(policy_test_iam());
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/norm-bucket", Body::empty()))
+        .await
+        .unwrap();
+    seed_object(&app, "norm-bucket", "secret/file.txt").await;
+    seed_object(&app, "norm-bucket", "open.txt").await;
+
+    let policy = r#"{
+      "Version": "2012-10-17",
+      "Statement": [
+        {"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject",
+         "Resource": "arn:aws:s3:::norm-bucket/*"},
+        {"Effect": "Deny", "Principal": "*", "Action": "s3:GetObject",
+         "Resource": "arn:aws:s3:::norm-bucket/secret/*"}
+      ]
+    }"#;
+    assert_eq!(
+        put_policy_doc(&app, "norm-bucket", policy).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let open = app
+        .clone()
+        .oneshot(anon_request(Method::GET, "/norm-bucket/open.txt"))
+        .await
+        .unwrap();
+    assert_eq!(open.status(), StatusCode::OK);
+
+    for uri in [
+        "/norm-bucket/secret/file.txt",
+        "/norm-bucket/%2Fsecret/file.txt",
+        "/norm-bucket/%5Csecret/file.txt",
+        "/norm-bucket//secret/file.txt",
+        "/norm-bucket/secret%2F%2Ffile.txt",
+        "/norm-bucket/secret//file.txt",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(anon_request(Method::GET, uri))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{}", uri);
+    }
+}
+
+#[tokio::test]
+async fn test_policy_prefix_condition_decodes_plus_as_space() {
+    let (app, _tmp) = test_app_with_iam(policy_test_iam());
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/plus-bucket", Body::empty()))
+        .await
+        .unwrap();
+
+    let policy = r#"{
+      "Version": "2012-10-17",
+      "Statement": [
+        {"Effect": "Allow", "Principal": "*", "Action": "s3:ListBucket",
+         "Resource": "arn:aws:s3:::plus-bucket"},
+        {"Effect": "Deny", "Principal": "*", "Action": "s3:ListBucket",
+         "Resource": "arn:aws:s3:::plus-bucket",
+         "Condition": {"StringLike": {"s3:prefix": "secret folder/*"}}}
+      ]
+    }"#;
+    assert_eq!(
+        put_policy_doc(&app, "plus-bucket", policy).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(anon_request(
+            Method::GET,
+            "/plus-bucket?list-type=2&prefix=secret+folder/",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_duplicate_amz_headers_rejected() {
+    let (app, _tmp) = test_app_with_iam(policy_test_iam());
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/dup-bucket", Body::empty()))
+        .await
+        .unwrap();
+
+    let mut req = anon_request(Method::PUT, "/dup-bucket/a.txt");
+    req.headers_mut()
+        .append("x-amz-acl", "public-read".parse().unwrap());
+    req.headers_mut()
+        .append("x-amz-acl", "private".parse().unwrap());
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_secure_transport_uses_trusted_proxy_hop() {
+    let (app, _tmp) = test_app_with_iam_and(policy_test_iam(), |config| {
+        config.num_trusted_proxies = 1;
+    });
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/tls-bucket", Body::empty()))
+        .await
+        .unwrap();
+    seed_object(&app, "tls-bucket", "a.txt").await;
+
+    let policy = r#"{
+      "Version": "2012-10-17",
+      "Statement": [
+        {"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject",
+         "Resource": "arn:aws:s3:::tls-bucket/*",
+         "Condition": {"Bool": {"aws:SecureTransport": "true"}}}
+      ]
+    }"#;
+    assert_eq!(
+        put_policy_doc(&app, "tls-bucket", policy).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let get = |proto: &'static str| {
+        let mut req = anon_request(Method::GET, "/tls-bucket/a.txt");
+        req.headers_mut()
+            .insert("x-forwarded-proto", proto.parse().unwrap());
+        app.clone().oneshot(req)
+    };
+    assert_eq!(get("https").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        get("https, http").await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(get("http, https").await.unwrap().status(), StatusCode::OK);
+}

@@ -54,13 +54,14 @@ fn match_origin(pattern: &str, origin: &str) -> bool {
     if pattern == origin {
         return true;
     }
-    if let Some(suffix) = pattern.strip_prefix('*') {
-        return origin.ends_with(suffix);
+    match pattern.split_once('*') {
+        Some((prefix, suffix)) if !suffix.contains('*') => {
+            origin.len() >= prefix.len() + suffix.len()
+                && origin.starts_with(prefix)
+                && origin.ends_with(suffix)
+        }
+        _ => false,
     }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return origin.starts_with(prefix);
-    }
-    false
 }
 
 fn match_header(pattern: &str, header: &str) -> bool {
@@ -110,7 +111,7 @@ fn find_matching_rule_for_actual<'a>(
     })
 }
 
-fn bucket_from_path(path: &str) -> Option<&str> {
+fn bucket_from_path(path: &str) -> Option<String> {
     let trimmed = path.trim_start_matches('/');
     if trimmed.is_empty() {
         return None;
@@ -118,8 +119,10 @@ fn bucket_from_path(path: &str) -> Option<&str> {
     if trimmed.starts_with("myfsio/") {
         return None;
     }
-    let first = trimmed.split('/').next().unwrap_or("");
-    if myfsio_storage::validation::validate_bucket_name(first).is_some() {
+    let first = percent_encoding::percent_decode_str(trimmed.split('/').next().unwrap_or(""))
+        .decode_utf8_lossy()
+        .into_owned();
+    if myfsio_storage::validation::validate_bucket_name(&first).is_some() {
         return None;
     }
     Some(first)
@@ -146,7 +149,7 @@ async fn resolve_bucket(state: &AppState, headers: &HeaderMap, path: &str) -> Op
     if let Some(name) = bucket_from_host(state, headers).await {
         return Some(name);
     }
-    bucket_from_path(path).map(str::to_string)
+    bucket_from_path(path)
 }
 
 fn apply_rule_headers(headers: &mut axum::http::HeaderMap, rule: &CorsRule, origin: &str) {
@@ -280,4 +283,47 @@ pub async fn bucket_cors_layer(
     }
 
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bucket_from_path, match_origin};
+
+    #[test]
+    fn origin_wildcard_matches_anywhere_once() {
+        assert!(match_origin(
+            "https://*.example.com",
+            "https://app.example.com"
+        ));
+        assert!(!match_origin(
+            "https://*.example.com",
+            "https://example.com"
+        ));
+        assert!(!match_origin(
+            "https://*.example.com",
+            "http://app.example.com"
+        ));
+        assert!(!match_origin(
+            "https://*.example.com",
+            "https://app.example.com.evil.com"
+        ));
+        assert!(match_origin("*.example.com", "https://a.example.com"));
+        assert!(!match_origin(
+            "https://example.com",
+            "https://example.com.evil.com"
+        ));
+        assert!(!match_origin("https://*.*.com", "https://a.b.com"));
+    }
+
+    #[test]
+    fn bucket_from_path_decodes_percent_encoding() {
+        assert_eq!(
+            bucket_from_path("/%6dybucket/file").as_deref(),
+            Some("mybucket")
+        );
+        assert_eq!(
+            bucket_from_path("/mybucket/file").as_deref(),
+            Some("mybucket")
+        );
+    }
 }

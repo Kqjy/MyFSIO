@@ -587,7 +587,14 @@ pub async fn auth_layer(State(state): State<AppState>, mut req: Request, next: N
     } else {
         let auth_path = path.clone();
 
-        match try_auth(&state, &req) {
+        let auth_result = match duplicate_amz_header(req.headers()) {
+            Some(name) => AuthResult::Denied(S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                format!("Header {} must not be repeated", name),
+            )),
+            None => try_auth(&state, &req),
+        };
+        match auth_result {
             AuthResult::NoAuth => {
                 let ctx = build_request_context(&state, &req, None);
                 match authorize_request(
@@ -882,23 +889,18 @@ async fn authorize_request(
         };
     }
 
-    let mut segments = path
-        .trim_start_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty());
-    let bucket_raw = match segments.next() {
-        Some(b) => b,
-        None => {
-            return Err(S3Error::new(S3ErrorCode::AccessDenied, "Access denied"));
-        }
-    };
+    let trimmed_path = path.trim_start_matches('/');
+    let (bucket_raw, key_raw) = trimmed_path.split_once('/').unwrap_or((trimmed_path, ""));
+    if bucket_raw.is_empty() {
+        return Err(S3Error::new(S3ErrorCode::AccessDenied, "Access denied"));
+    }
     let bucket = &urlencoding_decode(bucket_raw);
     if let Some(reason) = myfsio_storage::validation::bucket_name_rejection(bucket) {
         return Err(S3Error::new(S3ErrorCode::InvalidBucketName, reason));
     }
-    let remaining: Vec<String> = segments.map(urlencoding_decode).collect();
+    let object_key = normalize_policy_object_key(key_raw);
 
-    if remaining.is_empty() {
+    if object_key.is_empty() {
         if *method == Method::POST
             && matches!(
                 crate::handlers::parse_bucket_subresource(Some(query)),
@@ -921,7 +923,6 @@ async fn authorize_request(
         .await;
     }
 
-    let object_key = remaining.join("/");
     let object_subresource = match crate::handlers::parse_object_subresource(Some(query)) {
         Ok(value) => value,
         Err(selectors) => return Err(crate::handlers::ambiguous_subresource_error(&selectors)),
@@ -939,7 +940,7 @@ async fn authorize_request(
                     .map(|(key, _)| key)
                     .unwrap_or(src_key_and_query);
                 let src_bucket = urlencoding_decode(src_bucket_raw);
-                let src_key = urlencoding_decode(src_key_raw);
+                let src_key = normalize_policy_object_key(src_key_raw);
                 if let Some(reason) = myfsio_storage::validation::bucket_name_rejection(&src_bucket)
                 {
                     return Err(S3Error::new(S3ErrorCode::InvalidBucketName, reason));
@@ -950,6 +951,11 @@ async fn authorize_request(
                     } else {
                         "s3:GetObject"
                     };
+                let mut source_ctx = ctx.clone();
+                match crate::handlers::copy_source_version_id(copy_source) {
+                    Some(version_id) => source_ctx.set("s3:VersionId", version_id),
+                    None => source_ctx.remove("s3:VersionId"),
+                }
                 let source_allowed = authorize_action(
                     state,
                     principal,
@@ -958,7 +964,7 @@ async fn authorize_request(
                     Some(source_s3_action),
                     Some(&src_key),
                     Some(false),
-                    ctx,
+                    &source_ctx,
                 )
                 .await
                 .is_ok();
@@ -1236,6 +1242,15 @@ enum PolicyDecision {
 
 const EXISTING_TAG_KEY_PREFIX: &str = "s3:existingobjecttag/";
 
+fn duplicate_amz_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .keys()
+        .find(|name| {
+            name.as_str().starts_with("x-amz-") && headers.get_all(*name).iter().nth(1).is_some()
+        })
+        .map(|name| name.as_str().to_string())
+}
+
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -1257,16 +1272,15 @@ pub(crate) fn build_request_context(
     }
 
     let forwarded_https = trusted_proxies > 0
-        && header_str(headers, "x-forwarded-proto")
-            .map(|value| {
-                value
-                    .split(',')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("https")
-            })
-            .unwrap_or(false);
+        && headers
+            .get_all("x-forwarded-proto")
+            .iter()
+            .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+            .map(<[u8]>::trim_ascii)
+            .filter(|part| !part.is_empty())
+            .rev()
+            .nth(trusted_proxies - 1)
+            .is_some_and(|proto| proto.eq_ignore_ascii_case(b"https"));
     let scheme_https = req
         .uri()
         .scheme()
@@ -1322,7 +1336,7 @@ pub(crate) fn build_request_context(
     let query = req.uri().query().unwrap_or("");
     let mut signed_query = false;
     let mut query_amz_date: Option<String> = None;
-    for (key, value) in parse_query_params(query) {
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()).into_owned() {
         match key.as_str() {
             "prefix" => ctx.set("s3:prefix", value),
             "delimiter" => ctx.set("s3:delimiter", value),
@@ -1412,7 +1426,19 @@ async fn with_existing_object_tags(
 ) -> Result<RequestContext, S3Error> {
     use myfsio_storage::error::StorageError;
     let mut enriched = ctx.clone();
-    match state.storage.get_object_tags(bucket, key).await {
+    let tags = match ctx
+        .first("s3:VersionId")
+        .filter(|id| !id.is_empty() && *id != "null")
+    {
+        Some(version_id) => {
+            state
+                .storage
+                .get_object_version_tags(bucket, key, version_id)
+                .await
+        }
+        None => state.storage.get_object_tags(bucket, key).await,
+    };
+    match tags {
         Ok(tags) => {
             for tag in tags {
                 enriched.set(&format!("s3:ExistingObjectTag/{}", tag.key), tag.value);
@@ -1566,6 +1592,8 @@ fn evaluate_policy_statement(
 
     effect
 }
+
+const SIGNED_HEADER_UNSIGNED_ALLOWLIST: &[&str] = &["x-amz-content-sha256", "x-amz-date"];
 
 const PRESIGNED_UNSIGNED_HEADER_ALLOWLIST: &[&str] = &[
     "x-amz-content-sha256",
@@ -1889,6 +1917,20 @@ fn verify_sigv4_header(state: &AppState, req: &Request, auth_str: &str) -> AuthR
         return AuthResult::Denied(S3Error::new(
             S3ErrorCode::SignatureDoesNotMatch,
             "SignedHeaders must include x-amz-date or date",
+        ));
+    }
+    if let Some(unsigned) = req.headers().keys().find(|name| {
+        let lower = name.as_str().to_ascii_lowercase();
+        lower.starts_with("x-amz-")
+            && !SIGNED_HEADER_UNSIGNED_ALLOWLIST.contains(&lower.as_str())
+            && !signed_lc.contains(&lower)
+    }) {
+        return AuthResult::Denied(S3Error::new(
+            S3ErrorCode::SignatureDoesNotMatch,
+            format!(
+                "Header '{}' must be included in SignedHeaders",
+                unsigned.as_str()
+            ),
         ));
     }
     let header_values: Vec<(String, String)> = signed_headers
@@ -2249,6 +2291,12 @@ fn parse_query_params(query: &str) -> Vec<(String, String)> {
             Some((urlencoding_decode(key), urlencoding_decode(value)))
         })
         .collect()
+}
+
+fn normalize_policy_object_key(raw: &str) -> String {
+    urlencoding_decode(raw)
+        .trim_start_matches(['/', '\\'])
+        .to_string()
 }
 
 fn urlencoding_decode(s: &str) -> String {
