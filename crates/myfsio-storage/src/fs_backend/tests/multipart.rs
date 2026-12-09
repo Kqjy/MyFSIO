@@ -1631,7 +1631,7 @@ async fn concurrent_versioned_segmented_completes_commit_one_version() {
         .list_object_versions("ver-race", "obj.bin")
         .await
         .unwrap();
-    assert!(versions.len() <= 1);
+    assert!(versions.is_empty());
     assert_segmented_body_intact(&backend, "ver-race").await;
 }
 

@@ -393,8 +393,11 @@ impl FsStorageBackend {
         self.meta_read_cache
             .lock()
             .pop(&(bucket.clone(), key.clone()));
+        let staged_seg = staged_metadata
+            .get(crate::segments::META_KEY_SEGMENTS)
+            .and_then(Value::as_str);
         if matches!(versioning_status, VersioningStatus::Suspended) {
-            self.purge_archived_null_version_sync(&bucket, &key, None)?;
+            self.purge_archived_null_version_sync(&bucket, &key, staged_seg)?;
         }
         let release_old = match versioning_status {
             VersioningStatus::Disabled => true,
@@ -403,9 +406,6 @@ impl FsStorageBackend {
         };
         if release_old {
             if let Some(old_seg) = old_segments {
-                let staged_seg = staged_metadata
-                    .get(crate::segments::META_KEY_SEGMENTS)
-                    .and_then(Value::as_str);
                 if staged_seg != Some(old_seg.as_str()) {
                     self.release_segment_dir(&bucket, &old_seg);
                 }
