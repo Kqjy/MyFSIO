@@ -2314,6 +2314,11 @@ mod tests {
 }
 
 fn parse_tagging_xml(xml: &str) -> Result<Vec<myfsio_common::types::Tag>, String> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|err| format!("Malformed tagging XML: {}", err))?;
+    if doc.root_element().tag_name().name() != "Tagging" {
+        return Err("Malformed tagging XML: root element must be Tagging".to_string());
+    }
     let mut tags = Vec::new();
     let mut in_tag = false;
     let mut current_key = String::new();
@@ -2537,6 +2542,25 @@ mod tagging_xml_tests {
     fn parse_tagging_rejects_malformed_xml() {
         let xml = "<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></Wrong></Tagging>";
         assert!(parse_tagging_xml(xml).is_err());
+    }
+
+    #[test]
+    fn parse_tagging_rejects_truncated_empty_and_foreign_documents() {
+        for xml in [
+            "<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value>",
+            "not xml",
+            "",
+            "<Wrong/>",
+        ] {
+            assert!(parse_tagging_xml(xml).is_err(), "{xml:?}");
+        }
+    }
+
+    #[test]
+    fn parse_tagging_accepts_empty_tag_set() {
+        assert!(parse_tagging_xml("<Tagging><TagSet/></Tagging>")
+            .unwrap()
+            .is_empty());
     }
 }
 
