@@ -577,10 +577,32 @@ impl PlanBuilder {
             .collect::<Vec<_>>()
             .join(".");
 
+        if func.filter.is_some() {
+            return Err(format!("FILTER clause is not supported in {}", name));
+        }
+        if func.over.is_some() {
+            return Err(format!("OVER clause is not supported in {}", name));
+        }
+        if !func.within_group.is_empty() {
+            return Err(format!("WITHIN GROUP is not supported in {}", name));
+        }
+        if func.null_treatment.is_some() {
+            return Err(format!("NULL treatment is not supported in {}", name));
+        }
+        if !matches!(func.parameters, sql::FunctionArguments::None) {
+            return Err(format!("Function parameters are not supported in {}", name));
+        }
+
         let arg_list = match &func.args {
             sql::FunctionArguments::List(list) => {
                 if list.duplicate_treatment.is_some() {
                     return Err(format!("DISTINCT is not supported in {}", name));
+                }
+                if !list.clauses.is_empty() {
+                    return Err(format!(
+                        "Function argument clauses are not supported in {}",
+                        name
+                    ));
                 }
                 list.args.clone()
             }

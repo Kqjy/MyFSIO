@@ -704,4 +704,32 @@ mod tests {
             "{\"name\":\"bob\",\"score\":null}\n{\"name\":\"carol\",\"score\":7.25}\n"
         );
     }
+
+    #[test]
+    fn rejects_aggregate_filter_and_over_clauses() {
+        let filter_err = plan_query("SELECT COUNT(*) FILTER (WHERE a > 1) FROM s3object")
+            .err()
+            .expect("FILTER on aggregate should be rejected");
+        assert!(filter_err.contains("FILTER"), "got: {}", filter_err);
+
+        let sum_filter_err = plan_query("SELECT SUM(a) FILTER (WHERE b = 'x') FROM s3object")
+            .err()
+            .expect("FILTER on SUM should be rejected");
+        assert!(sum_filter_err.contains("FILTER"), "got: {}", sum_filter_err);
+
+        let over_err = plan_query("SELECT SUM(a) OVER () FROM s3object")
+            .err()
+            .expect("OVER on aggregate should be rejected");
+        assert!(over_err.contains("OVER"), "got: {}", over_err);
+
+        let over_partition_err =
+            plan_query("SELECT COUNT(*) OVER (PARTITION BY b ORDER BY a) FROM s3object")
+                .err()
+                .expect("window OVER clause should be rejected");
+        assert!(
+            over_partition_err.contains("OVER"),
+            "got: {}",
+            over_partition_err
+        );
+    }
 }
