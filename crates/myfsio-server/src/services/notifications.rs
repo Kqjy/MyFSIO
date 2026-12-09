@@ -3,6 +3,48 @@ use chrono::{DateTime, Utc};
 use myfsio_storage::traits::StorageEngine;
 use serde::Serialize;
 use serde_json::json;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
+
+const MAX_CONCURRENT_DELIVERIES: usize = 64;
+
+fn delivery_slots() -> Arc<Semaphore> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_DELIVERIES)))
+        .clone()
+}
+
+fn build_webhook_client(allow_internal: bool) -> Option<reqwest::Client> {
+    match reqwest::Client::builder()
+        .dns_resolver(crate::services::safe_resolver::shared(allow_internal))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    {
+        Ok(client) => Some(client),
+        Err(err) => {
+            tracing::warn!("Failed to build SSRF-safe webhook client: {}", err);
+            None
+        }
+    }
+}
+
+fn webhook_client(allow_internal: bool) -> Option<reqwest::Client> {
+    static GUARDED: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    static UNGUARDED: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    let cell = if allow_internal { &UNGUARDED } else { &GUARDED };
+    cell.get_or_init(|| build_webhook_client(allow_internal))
+        .clone()
+}
+
+pub async fn validate_webhook_url(url: &str, allow_internal: bool) -> Result<(), String> {
+    if allow_internal {
+        return Ok(());
+    }
+    crate::services::endpoint_guard::guard_external_endpoint_async(url).await
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookDestination {
@@ -203,7 +245,19 @@ fn emit_notifications(
     source_ip: String,
     user_identity: String,
 ) {
+    let permit = match delivery_slots().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            tracing::warn!(
+                "Dropping {} notification for {}: too many deliveries in flight",
+                event_name,
+                bucket
+            );
+            return;
+        }
+    };
     tokio::spawn(async move {
+        let _permit = permit;
         let config = match state.storage.get_bucket_config(&bucket).await {
             Ok(config) => config,
             Err(_) => return,
@@ -250,26 +304,23 @@ fn emit_notifications(
             }),
         };
         let payload = json!({ "Records": [record] });
-        let resolver =
-            crate::services::safe_resolver::shared(state.config.allow_internal_endpoints);
-        let client = match reqwest::Client::builder()
-            .dns_resolver(resolver)
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-        {
-            Ok(client) => client,
-            Err(err) => {
-                tracing::warn!(
-                    "Failed to build SSRF-safe webhook client for {}: {}",
-                    bucket,
-                    err
-                );
-                return;
-            }
+        let allow_internal = state.config.allow_internal_endpoints;
+        let Some(client) = webhook_client(allow_internal) else {
+            return;
         };
 
         for config in configs {
             if !config.matches_event(&event_name, &key) {
+                continue;
+            }
+            if let Err(reason) = validate_webhook_url(&config.destination.url, allow_internal).await
+            {
+                tracing::warn!(
+                    "Refusing notification for {} to {}: {}",
+                    event_name,
+                    config.destination.url,
+                    reason
+                );
                 continue;
             }
             let result = client
@@ -305,6 +356,46 @@ fn child_text(node: &roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejects_internal_webhook_urls() {
+        for url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:5000/",
+            "http://a@[::1]:5000/",
+            "http://a@[::ffff:169.254.169.254]/",
+        ] {
+            assert!(validate_webhook_url(url, false).await.is_err(), "{url}");
+            assert!(validate_webhook_url(url, true).await.is_ok(), "{url}");
+        }
+        assert!(validate_webhook_url("http://192.0.2.10/hook", false)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn webhook_client_does_not_follow_redirects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let client = webhook_client(true).unwrap();
+        let resp = client
+            .post(format!("http://{}/hook", addr))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 307);
+    }
 
     #[test]
     fn parse_webhook_configuration() {

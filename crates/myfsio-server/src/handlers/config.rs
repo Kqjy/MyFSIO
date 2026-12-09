@@ -1385,7 +1385,23 @@ pub async fn put_notification(state: &AppState, bucket: &str, body: Body) -> Res
         None
     } else {
         match parse_notification_configurations(&raw) {
-            Ok(_) => Some(serde_json::Value::String(raw)),
+            Ok(configs) => {
+                for config in &configs {
+                    if let Err(reason) = crate::services::notifications::validate_webhook_url(
+                        &config.destination.url,
+                        state.config.allow_internal_endpoints,
+                    )
+                    .await
+                    {
+                        return custom_xml_error(
+                            StatusCode::BAD_REQUEST,
+                            "InvalidArgument",
+                            &format!("Invalid webhook destination URL: {}", reason),
+                        );
+                    }
+                }
+                Some(serde_json::Value::String(raw))
+            }
             Err(message) => {
                 let code = if message.contains("Destination URL is required") {
                     "InvalidArgument"
