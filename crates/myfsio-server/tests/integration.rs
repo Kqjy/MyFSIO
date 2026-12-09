@@ -18157,3 +18157,65 @@ async fn test_list_buckets_filtered_to_buckets_user_can_list() {
     assert!(body.contains("<Name>bucket-a</Name>"));
     assert!(body.contains("<Name>bucket-b</Name>"));
 }
+
+fn nested_raw_value_policy(layers: usize) -> String {
+    let mut doc = String::from("{\"expiration\":\"2099-01-01T00:00:00Z\"}");
+    for _ in 0..layers {
+        doc = format!(
+            "{open}{{\"$serde_json::private::RawValue\":{doc}}}{close}",
+            open = "[".repeat(120),
+            close = "]".repeat(120),
+        );
+    }
+    doc
+}
+
+#[tokio::test]
+async fn test_post_form_rejects_deeply_nested_raw_value_policy() {
+    use base64::engine::general_purpose::STANDARD as B64Std;
+
+    let (app, _tmp) = test_app();
+
+    app.clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/form-nested-policy",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+
+    let boundary = "----NestedPolicyBoundary";
+    let mut fields = post_form_auth_fields("nested.bin");
+    let policy = B64Std.encode(nested_raw_value_policy(150).as_bytes());
+    for field in fields.iter_mut() {
+        if field.0 == "policy" {
+            field.1 = policy.clone();
+        }
+    }
+    let body = multipart_form_body(boundary, &fields, Some(("file", b"payload")));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/form-nested-policy")
+                .header("x-access-key", TEST_ACCESS_KEY)
+                .header("x-secret-key", TEST_SECRET_KEY)
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={}", boundary),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        resp.status().is_client_error(),
+        "expected a 4xx for a deeply nested policy, got {}",
+        resp.status()
+    );
+}
