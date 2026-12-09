@@ -25,7 +25,7 @@ pub(super) fn evaluate_get_preconditions(
         .and_then(|v| v.to_str().ok())
     {
         if let Some(t) = parse_http_date(value) {
-            if meta.last_modified > t {
+            if whole_seconds(meta.last_modified) > t {
                 return Some(s3_error_response(S3Error::from_code(
                     S3ErrorCode::PreconditionFailed,
                 )));
@@ -42,7 +42,7 @@ pub(super) fn evaluate_get_preconditions(
         .and_then(|v| v.to_str().ok())
     {
         if let Some(t) = parse_http_date(value) {
-            if meta.last_modified <= t {
+            if whole_seconds(meta.last_modified) <= t {
                 return Some(not_modified_response(meta));
             }
         }
@@ -107,7 +107,7 @@ pub(super) async fn evaluate_put_preconditions(
                 .and_then(|v| v.to_str().ok())
             {
                 if let Some(t) = parse_http_date(value) {
-                    if meta.last_modified > t {
+                    if whole_seconds(meta.last_modified) > t {
                         return Some(s3_error_response(S3Error::from_code(
                             S3ErrorCode::PreconditionFailed,
                         )));
@@ -125,7 +125,7 @@ pub(super) async fn evaluate_put_preconditions(
                 .and_then(|v| v.to_str().ok())
             {
                 if let Some(t) = parse_http_date(value) {
-                    if meta.last_modified <= t {
+                    if whole_seconds(meta.last_modified) <= t {
                         return Some(s3_error_response(S3Error::from_code(
                             S3ErrorCode::PreconditionFailed,
                         )));
@@ -170,7 +170,7 @@ pub(super) fn evaluate_copy_preconditions(
         .and_then(|v| v.to_str().ok())
     {
         if let Some(t) = parse_http_date(value) {
-            if source_meta.last_modified > t {
+            if whole_seconds(source_meta.last_modified) > t {
                 return Some(s3_error_response(S3Error::from_code(
                     S3ErrorCode::PreconditionFailed,
                 )));
@@ -189,7 +189,7 @@ pub(super) fn evaluate_copy_preconditions(
         .and_then(|v| v.to_str().ok())
     {
         if let Some(t) = parse_http_date(value) {
-            if source_meta.last_modified <= t {
+            if whole_seconds(source_meta.last_modified) <= t {
                 return Some(s3_error_response(S3Error::from_code(
                     S3ErrorCode::PreconditionFailed,
                 )));
@@ -268,6 +268,10 @@ pub(super) fn put_conditions_from_headers(
     }
 }
 
+fn whole_seconds(value: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp(value.timestamp(), 0).unwrap_or(value)
+}
+
 pub(super) fn parse_http_date(value: &str) -> Option<DateTime<Utc>> {
     let trimmed = value.trim();
     if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
@@ -309,4 +313,19 @@ pub(super) fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod whole_seconds_tests {
+    use super::*;
+
+    #[test]
+    fn sub_second_last_modified_matches_http_date() {
+        let modified = DateTime::parse_from_rfc3339("2026-01-02T03:04:05.678Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let header = parse_http_date("Fri, 02 Jan 2026 03:04:05 GMT").unwrap();
+        assert!(whole_seconds(modified) <= header);
+        assert!(!(whole_seconds(modified) > header));
+    }
 }

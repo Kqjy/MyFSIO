@@ -794,10 +794,7 @@ impl FsStorageBackend {
         let last_modified = meta
             .get("__last_modified__")
             .and_then(|value| value.parse::<f64>().ok())
-            .and_then(|mtime| {
-                Utc.timestamp_opt(mtime as i64, ((mtime % 1.0) * 1_000_000_000.0) as u32)
-                    .single()
-            });
+            .and_then(|mtime| Utc.timestamp_opt(mtime.floor() as i64, 0).single());
         if let Some(ref value) = conditions.if_match {
             if !Self::etag_condition_matches(value, etag) {
                 return Err(Self::precondition_failed());
