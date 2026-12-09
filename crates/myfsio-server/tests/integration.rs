@@ -18845,3 +18845,179 @@ async fn test_put_logging_requires_write_access_to_target_bucket() {
         .unwrap();
     assert_eq!(admin.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn test_put_logging_target_authz_uses_target_prefix() {
+    const PREFIX_ACCESS_KEY: &str = "AKIAPREFIXLOGGING000";
+    const PREFIX_SECRET_KEY: &str = "prefix-logging-secret-key";
+    const SOURCE_ACCESS_KEY: &str = "AKIASOURCELOGGING000";
+    const SOURCE_SECRET_KEY: &str = "source-logging-secret-key";
+    let (app, _tmp) = test_app_with_iam(serde_json::json!({
+        "version": 2,
+        "users": [
+            {
+                "user_id": "u-admin",
+                "display_name": "admin",
+                "enabled": true,
+                "access_keys": [{
+                    "access_key": TEST_ACCESS_KEY,
+                    "secret_key": TEST_SECRET_KEY,
+                    "status": "active"
+                }],
+                "policies": [{"bucket": "*", "actions": ["*"], "prefix": "*"}]
+            },
+            {
+                "user_id": "u-prefix",
+                "display_name": "prefix",
+                "enabled": true,
+                "access_keys": [{
+                    "access_key": PREFIX_ACCESS_KEY,
+                    "secret_key": PREFIX_SECRET_KEY,
+                    "status": "active"
+                }],
+                "policies": [
+                    {"bucket": "log-source", "actions": ["*"], "prefix": "*"},
+                    {"bucket": "log-prefixed", "actions": ["write"], "prefix": "logs/*"}
+                ]
+            },
+            {
+                "user_id": "u-source",
+                "display_name": "source",
+                "enabled": true,
+                "access_keys": [{
+                    "access_key": SOURCE_ACCESS_KEY,
+                    "secret_key": SOURCE_SECRET_KEY,
+                    "status": "active"
+                }],
+                "policies": [{"bucket": "log-source", "actions": ["*"], "prefix": "*"}]
+            }
+        ]
+    }));
+
+    for bucket in [
+        "/log-source",
+        "/log-prefixed",
+        "/log-denied",
+        "/log-granted",
+    ] {
+        app.clone()
+            .oneshot(signed_request(Method::PUT, bucket, Body::empty()))
+            .await
+            .unwrap();
+    }
+
+    let set_policy = |bucket: &str, policy: String| {
+        Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/{}?policy", bucket))
+            .header("x-access-key", TEST_ACCESS_KEY)
+            .header("x-secret-key", TEST_SECRET_KEY)
+            .header("content-type", "application/json")
+            .body(Body::from(policy))
+            .unwrap()
+    };
+    let deny = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Deny",
+            "Principal": "*",
+            "Action": "s3:PutObject",
+            "Resource": "arn:aws:s3:::log-denied/*"
+        }]
+    })
+    .to_string();
+    let resp = app
+        .clone()
+        .oneshot(set_policy("log-denied", deny))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let grant = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": "s3:PutObject",
+            "Resource": "arn:aws:s3:::log-granted/logs/*"
+        }]
+    })
+    .to_string();
+    let resp = app
+        .clone()
+        .oneshot(set_policy("log-granted", grant))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let put_logging = |access: &str, secret: &str, target: &str, prefix: &str| {
+        Request::builder()
+            .method(Method::PUT)
+            .uri("/log-source?logging")
+            .header("x-access-key", access)
+            .header("x-secret-key", secret)
+            .body(Body::from(format!(
+                "<BucketLoggingStatus><LoggingEnabled><TargetBucket>{}</TargetBucket><TargetPrefix>{}</TargetPrefix></LoggingEnabled></BucketLoggingStatus>",
+                target, prefix
+            )))
+            .unwrap()
+    };
+
+    let cases = [
+        (
+            TEST_ACCESS_KEY,
+            TEST_SECRET_KEY,
+            "log-denied",
+            "logs/",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            PREFIX_ACCESS_KEY,
+            PREFIX_SECRET_KEY,
+            "log-prefixed",
+            "logs/",
+            StatusCode::OK,
+        ),
+        (
+            PREFIX_ACCESS_KEY,
+            PREFIX_SECRET_KEY,
+            "log-prefixed",
+            "other/",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            PREFIX_ACCESS_KEY,
+            PREFIX_SECRET_KEY,
+            "log-prefixed",
+            "",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            SOURCE_ACCESS_KEY,
+            SOURCE_SECRET_KEY,
+            "log-granted",
+            "logs/",
+            StatusCode::OK,
+        ),
+        (
+            SOURCE_ACCESS_KEY,
+            SOURCE_SECRET_KEY,
+            "log-granted",
+            "other/",
+            StatusCode::FORBIDDEN,
+        ),
+    ];
+    for (access, secret, target, prefix, expected) in cases {
+        let resp = app
+            .clone()
+            .oneshot(put_logging(access, secret, target, prefix))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            expected,
+            "target={} prefix={:?}",
+            target,
+            prefix
+        );
+    }
+}

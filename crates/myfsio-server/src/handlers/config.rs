@@ -1526,13 +1526,14 @@ pub async fn put_logging(
         enabled: true,
     };
 
+    let target_key = format!("{}access-log", cfg.target_prefix);
     if let Err(err) = crate::middleware::authorize_action(
         state,
         principal,
         &cfg.target_bucket,
         "write",
         Some("s3:PutObject"),
-        None,
+        Some(target_key.as_str()),
         Some(true),
         &crate::middleware::current_request_context(principal),
     )
