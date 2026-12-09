@@ -345,28 +345,91 @@ pub async fn csrf_layer(
     )
 }
 
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn headers_match_csrf_field(header_bytes: &[u8]) -> bool {
+    let Ok(headers_text) = std::str::from_utf8(header_bytes) else {
+        return false;
+    };
+    for line in headers_text.split("\r\n") {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        for param in value.split(';') {
+            let Some((k, v)) = param.trim().split_once('=') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case("name") {
+                let unquoted = v.trim().trim_matches('"');
+                if unquoted == CSRF_FIELD_NAME {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn extract_multipart_token(content_type: &str, body: &[u8]) -> Option<String> {
     let boundary = multer::parse_boundary(content_type).ok()?;
-    let prefix = format!("--{}", boundary);
-    let text = std::str::from_utf8(body).ok()?;
-    let needle = "name=\"csrf_token\"";
-    let idx = text.find(needle)?;
-    let after = &text[idx + needle.len()..];
-    let body_start = after.find("\r\n\r\n")? + 4;
-    let tail = &after[body_start..];
-    let end = tail
-        .find(&format!("\r\n--{}", prefix.trim_start_matches("--")))
-        .or_else(|| tail.find("\r\n--"))
-        .unwrap_or(tail.len());
-    Some(tail[..end].trim().to_string())
+    let dash_boundary = format!("--{}", boundary).into_bytes();
+    let crlf_boundary = format!("\r\n--{}", boundary).into_bytes();
+
+    let mut pos = if body.starts_with(&dash_boundary) {
+        dash_boundary.len()
+    } else {
+        let idx = find_subslice(body, &crlf_boundary)?;
+        idx + crlf_boundary.len()
+    };
+
+    loop {
+        if body[pos..].starts_with(b"--") {
+            return None;
+        }
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else {
+            let rel = find_subslice(&body[pos..], &crlf_boundary)?;
+            pos += rel + crlf_boundary.len();
+            continue;
+        }
+
+        let header_end_rel = find_subslice(&body[pos..], b"\r\n\r\n")?;
+        let header_bytes = &body[pos..pos + header_end_rel];
+        let value_start = pos + header_end_rel + 4;
+
+        let next_rel = find_subslice(&body[value_start..], &crlf_boundary)?;
+        let value_bytes = &body[value_start..value_start + next_rel];
+
+        if headers_match_csrf_field(header_bytes) {
+            let token = std::str::from_utf8(value_bytes).ok()?;
+            return Some(token.trim().to_string());
+        }
+
+        pos = value_start + next_rel + crlf_boundary.len();
+    }
 }
 
 fn extract_session_cookie(req: &Request) -> Option<String> {
-    let raw = req.headers().get(header::COOKIE)?.to_str().ok()?;
-    for pair in raw.split(';') {
-        if let Ok(cookie) = Cookie::parse(pair.trim().to_string()) {
-            if cookie.name() == SESSION_COOKIE_NAME {
-                return Some(cookie.value().to_string());
+    for value in req.headers().get_all(header::COOKIE) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            if let Ok(cookie) = Cookie::parse(pair.trim().to_string()) {
+                if cookie.name() == SESSION_COOKIE_NAME {
+                    return Some(cookie.value().to_string());
+                }
             }
         }
     }
@@ -408,4 +471,77 @@ fn urldecode(s: &str) -> Option<String> {
         .decode_utf8()
         .ok()
         .map(|c| c.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_multipart_token_handles_binary_bytes_in_first_frame() {
+        let content_type = "multipart/form-data; boundary=BOUND123";
+        let mut frame = Vec::new();
+        frame.extend_from_slice(
+            b"--BOUND123\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\ntok-abc-123\r\n--BOUND123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"pic.png\"\r\nContent-Type: image/png\r\n\r\n",
+        );
+        frame.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE]);
+
+        assert_eq!(
+            extract_multipart_token(content_type, &frame).as_deref(),
+            Some("tok-abc-123")
+        );
+    }
+
+    #[test]
+    fn extract_multipart_token_skips_leading_binary_part_and_spoofed_payload() {
+        let content_type = "multipart/form-data; boundary=BOUND456";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            b"--BOUND456\r\nContent-Disposition: form-data; name=\"file\"; filename=\"bin.dat\"\r\n\r\n",
+        );
+        body.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x80]);
+        body.extend_from_slice(b"name=\"csrf_token\"\r\n\r\nspoofed");
+        body.extend_from_slice(
+            b"\r\n--BOUND456\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\nreal-token\r\n--BOUND456--\r\n",
+        );
+
+        assert_eq!(
+            extract_multipart_token(content_type, &body).as_deref(),
+            Some("real-token")
+        );
+    }
+
+    #[test]
+    fn extract_multipart_token_waits_for_closing_boundary() {
+        let content_type = "multipart/form-data; boundary=BOUND789";
+        let partial =
+            b"--BOUND789\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\npart";
+        assert_eq!(extract_multipart_token(content_type, partial), None);
+
+        let mut complete = partial.to_vec();
+        complete.extend_from_slice(b"ial-token\r\n--BOUND789--\r\n");
+        assert_eq!(
+            extract_multipart_token(content_type, &complete).as_deref(),
+            Some("partial-token")
+        );
+    }
+
+    #[test]
+    fn extract_session_cookie_scans_all_cookie_headers() {
+        let req = Request::builder()
+            .uri("/ui")
+            .header(header::COOKIE, "theme=dark")
+            .header(
+                header::COOKIE,
+                HeaderValue::from_bytes(b"bad=\xff").unwrap(),
+            )
+            .header(
+                header::COOKIE,
+                format!("other=1; {}=sess-xyz", SESSION_COOKIE_NAME),
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+
+        assert_eq!(extract_session_cookie(&req).as_deref(), Some("sess-xyz"));
+    }
 }
