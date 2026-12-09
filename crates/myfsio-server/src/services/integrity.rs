@@ -1329,11 +1329,7 @@ fn collect_index_entries(meta_root: &Path) -> HashMap<String, IndexEntryInfo> {
                     );
                 }
             } else if let Some(stem) = file_name.strip_suffix(".meta.json") {
-                let full_key = if dir_prefix.is_empty() {
-                    stem.to_string()
-                } else {
-                    format!("{}/{}", dir_prefix, stem)
-                };
+                let full_key = join_meta_key(&dir_prefix, stem);
                 if out.contains_key(&full_key) {
                     continue;
                 }
@@ -1807,6 +1803,11 @@ fn check_orphaned(
                         continue;
                     }
                     prefix.clone()
+                } else if name == DIR_MARKER_FILE {
+                    if prefix.is_empty() {
+                        continue;
+                    }
+                    format!("{}/", prefix)
                 } else if prefix.is_empty() {
                     name
                 } else {
@@ -2117,6 +2118,31 @@ mod tests {
             "no errors expected: {:?}",
             state.errors
         );
+    }
+
+    #[test]
+    fn scan_accepts_folder_marker_objects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let bucket = "testbucket";
+        let folder_dir = root.join(bucket).join("folder");
+        fs::create_dir_all(&folder_dir).unwrap();
+        fs::write(folder_dir.join(DIR_MARKER_FILE), b"").unwrap();
+
+        let meta_root = root
+            .join(SYSTEM_ROOT)
+            .join(SYSTEM_BUCKETS_DIR)
+            .join(bucket)
+            .join(BUCKET_META_DIR);
+        write_index(&meta_root.join("folder"), &[(DIR_MARKER_FILE, &md5_hex(b""))]);
+
+        let state = scan_all_buckets(root, 10_000, 0);
+
+        assert_eq!(state.invalid_metadata_keys, 0, "{:?}", state.issues);
+        assert_eq!(state.orphaned_objects, 0, "{:?}", state.issues);
+        assert_eq!(state.phantom_metadata, 0, "{:?}", state.issues);
+        assert_eq!(state.corrupted_objects, 0, "{:?}", state.issues);
+        assert!(state.errors.is_empty(), "{:?}", state.errors);
     }
 
     #[test]
