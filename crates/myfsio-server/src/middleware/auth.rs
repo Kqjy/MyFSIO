@@ -990,7 +990,7 @@ async fn authorize_request(
         action,
         Some(s3_action),
         Some(&object_key),
-        method_access(method),
+        object_request_access(method, action),
         ctx,
     )
     .await
@@ -1616,6 +1616,14 @@ fn policy_action_is_write(policy_action: &str) -> Option<bool> {
         Some(true)
     } else {
         None
+    }
+}
+
+fn object_request_access(method: &Method, action: &str) -> Option<bool> {
+    if action == "read" {
+        Some(false)
+    } else {
+        method_access(method)
     }
 }
 
@@ -3049,5 +3057,22 @@ mod tests {
                 PolicyDecision::Allow
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod object_request_access_tests {
+    use super::*;
+
+    #[test]
+    fn select_post_is_evaluated_as_read() {
+        assert_eq!(object_request_access(&Method::POST, "read"), Some(false));
+        assert!(action_grant_matches(
+            "s3:GetObject",
+            "read",
+            Some("s3:GetObject"),
+            object_request_access(&Method::POST, "read"),
+        ));
+        assert_eq!(object_request_access(&Method::POST, "write"), Some(true));
     }
 }
