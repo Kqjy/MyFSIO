@@ -591,6 +591,11 @@ pub(super) async fn delete_objects_handler(
                 let key = obj.key.clone();
                 let requested_vid = obj.version_id.clone();
                 let version_scoped = obj.version_id.as_deref().is_some_and(|v| !v.is_empty());
+                let mut item_ctx = crate::middleware::current_request_context(principal.as_ref());
+                match obj.version_id.as_deref().filter(|v| !v.is_empty()) {
+                    Some(version_id) => item_ctx.set("s3:VersionId", version_id),
+                    None => item_ctx.remove("s3:VersionId"),
+                }
                 if let Err(err) = crate::middleware::authorize_action(
                     &state,
                     principal.as_ref(),
@@ -603,7 +608,7 @@ pub(super) async fn delete_objects_handler(
                     }),
                     Some(&obj.key),
                     Some(true),
-                    &crate::middleware::current_request_context(principal.as_ref()),
+                    &item_ctx,
                 )
                 .await
                 {

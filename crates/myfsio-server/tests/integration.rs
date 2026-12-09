@@ -19196,3 +19196,307 @@ async fn test_secure_transport_uses_trusted_proxy_hop() {
     );
     assert_eq!(get("http, https").await.unwrap().status(), StatusCode::OK);
 }
+
+async fn put_tagged_object(app: &axum::Router, uri: &str, tagging: Option<&str>) -> String {
+    let mut builder = Request::builder()
+        .method(Method::PUT)
+        .uri(uri)
+        .header("x-access-key", TEST_ACCESS_KEY)
+        .header("x-secret-key", TEST_SECRET_KEY);
+    if let Some(tagging) = tagging {
+        builder = builder.header("x-amz-tagging", tagging);
+    }
+    let resp = app
+        .clone()
+        .oneshot(builder.body(Body::from("payload")).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "put {}", uri);
+    resp.headers()
+        .get("x-amz-version-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("null")
+        .to_string()
+}
+
+fn percent_encode_all(value: &str) -> String {
+    value.bytes().map(|b| format!("%{:02X}", b)).collect()
+}
+
+#[tokio::test]
+async fn test_existing_object_tag_deny_applies_to_targeted_version() {
+    let (app, _tmp) = test_app_with_iam(policy_test_iam());
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/tagv-bucket", Body::empty()))
+        .await
+        .unwrap();
+    put_tagged_object(&app, "/tagv-bucket/pre", Some("secret=yes")).await;
+    enable_versioning(&app, "tagv-bucket").await;
+    put_tagged_object(&app, "/tagv-bucket/pre", None).await;
+    let secret_vid = put_tagged_object(&app, "/tagv-bucket/doc", Some("secret=yes")).await;
+    assert_ne!(secret_vid, "null");
+    put_tagged_object(&app, "/tagv-bucket/doc", None).await;
+    put_tagged_object(&app, "/tagv-bucket/gone", None).await;
+
+    let policy = r#"{
+      "Version": "2012-10-17",
+      "Statement": [
+        {"Effect": "Allow", "Principal": "*",
+         "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject",
+                    "s3:DeleteObject", "s3:DeleteObjectVersion"],
+         "Resource": "arn:aws:s3:::tagv-bucket/*"},
+        {"Effect": "Deny", "Principal": "*",
+         "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:DeleteObjectVersion"],
+         "Resource": "arn:aws:s3:::tagv-bucket/*",
+         "Condition": {"StringEquals": {"s3:ExistingObjectTag/secret": "yes"}}}
+      ]
+    }"#;
+    assert_eq!(
+        put_policy_doc(&app, "tagv-bucket", policy).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let get = |uri: String| app.clone().oneshot(anon_request(Method::GET, &uri));
+    assert_eq!(
+        get("/tagv-bucket/doc".into()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(format!("/tagv-bucket/doc?versionId={}", secret_vid))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get("/tagv-bucket/pre".into()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        get("/tagv-bucket/pre?versionId=null".into())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let copy = Request::builder()
+        .method(Method::PUT)
+        .uri("/tagv-bucket/copied")
+        .header(
+            "x-amz-copy-source",
+            format!(
+                "/tagv-bucket/doc?versionId={}",
+                percent_encode_all(&secret_vid)
+            ),
+        )
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(copy).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let delete_xml = format!(
+        "<Delete><Object><Key>doc</Key><VersionId>{}</VersionId></Object></Delete>",
+        secret_vid
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/tagv-bucket?delete")
+                .body(Body::from(delete_xml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("AccessDenied"), "{}", body);
+    assert_eq!(
+        get(format!("/tagv-bucket/doc?versionId={}", secret_vid))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(anon_request(Method::DELETE, "/tagv-bucket/gone"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let marker_vid = resp
+        .headers()
+        .get("x-amz-version-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("delete marker version id")
+        .to_string();
+    let resp = app
+        .clone()
+        .oneshot(anon_request(
+            Method::DELETE,
+            &format!("/tagv-bucket/gone?versionId={}", marker_vid),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+fn header_sigv4_get(uri: &str, signed_extra: bool) -> Request<Body> {
+    use myfsio_auth::sigv4::{
+        build_string_to_sign, compute_signature, derive_signing_key, sha256_hex,
+    };
+    let now = chrono::Utc::now();
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let payload_hash = sha256_hex(b"");
+    let host = "127.0.0.1";
+    let (canonical_headers, signed_headers) = if signed_extra {
+        (
+            format!(
+                "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
+                host, payload_hash, amz_date
+            ),
+            "host;x-amz-content-sha256;x-amz-date",
+        )
+    } else {
+        (
+            format!("host:{}\nx-amz-date:{}\n", host, amz_date),
+            "host;x-amz-date",
+        )
+    };
+    let canonical_request = format!(
+        "GET\n{}\n\n{}\n{}\n{}",
+        uri, canonical_headers, signed_headers, payload_hash
+    );
+    let scope = format!("{}/us-east-1/s3/aws4_request", date_stamp);
+    let sts = build_string_to_sign(&amz_date, &scope, &canonical_request);
+    let key = derive_signing_key(TEST_SECRET_KEY, &date_stamp, "us-east-1", "s3");
+    let signature = compute_signature(&key, &sts);
+    Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header("host", host)
+        .header("x-amz-content-sha256", payload_hash)
+        .header("x-amz-date", amz_date)
+        .header(
+            "authorization",
+            format!(
+                "AWS4-HMAC-SHA256 Credential={}/{},SignedHeaders={},Signature={}",
+                TEST_ACCESS_KEY, scope, signed_headers, signature
+            ),
+        )
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_header_sigv4_rejects_unsigned_amz_headers() {
+    let (app, _tmp) = test_app_with_iam(policy_test_iam());
+    app.clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/unsigned-bucket",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    seed_object(&app, "unsigned-bucket", "a.txt").await;
+
+    let ok = app
+        .clone()
+        .oneshot(header_sigv4_get("/unsigned-bucket/a.txt", true))
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    let mut injected = header_sigv4_get("/unsigned-bucket/a.txt", true);
+    injected
+        .headers_mut()
+        .insert("x-amz-meta-injected", "1".parse().unwrap());
+    let resp = app.clone().oneshot(injected).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("SignatureDoesNotMatch"), "{}", body);
+
+    let resp = app
+        .clone()
+        .oneshot(header_sigv4_get("/unsigned-bucket/a.txt", false))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_percent_encoded_bucket_uses_bucket_cors_rules() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/mybucket", Body::empty()))
+        .await
+        .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/mybucket?cors")
+                .header("x-access-key", TEST_ACCESS_KEY)
+                .header("x-secret-key", TEST_SECRET_KEY)
+                .body(Body::from(
+                    "<CORSConfiguration><CORSRule><AllowedOrigin>https://good.example</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    let preflight = |uri: &'static str, origin: &'static str| {
+        app.clone().oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri(uri)
+                .header("origin", origin)
+                .header("access-control-request-method", "GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    for uri in ["/mybucket/file", "/%6dybucket/file"] {
+        let good = preflight(uri, "https://good.example").await.unwrap();
+        assert_eq!(
+            good.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://good.example"),
+            "{}",
+            uri
+        );
+        let evil = preflight(uri, "https://evil.example").await.unwrap();
+        assert!(
+            evil.headers().get("access-control-allow-origin").is_none(),
+            "{}: {:?}",
+            uri,
+            evil.headers()
+        );
+    }
+}

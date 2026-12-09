@@ -953,7 +953,9 @@ async fn authorize_request(
                     };
                 let mut source_ctx = ctx.clone();
                 match crate::handlers::copy_source_version_id(copy_source) {
-                    Some(version_id) => source_ctx.set("s3:VersionId", version_id),
+                    Some(version_id) => {
+                        source_ctx.set("s3:VersionId", urlencoding_decode(version_id))
+                    }
                     None => source_ctx.remove("s3:VersionId"),
                 }
                 let source_allowed = authorize_action(
@@ -1426,10 +1428,7 @@ async fn with_existing_object_tags(
 ) -> Result<RequestContext, S3Error> {
     use myfsio_storage::error::StorageError;
     let mut enriched = ctx.clone();
-    let tags = match ctx
-        .first("s3:VersionId")
-        .filter(|id| !id.is_empty() && *id != "null")
-    {
+    let tags = match ctx.first("s3:VersionId").filter(|id| !id.is_empty()) {
         Some(version_id) => {
             state
                 .storage
@@ -1448,7 +1447,8 @@ async fn with_existing_object_tags(
             StorageError::ObjectNotFound { .. }
             | StorageError::BucketNotFound(_)
             | StorageError::VersionNotFound { .. }
-            | StorageError::DeleteMarker { .. },
+            | StorageError::DeleteMarker { .. }
+            | StorageError::MethodNotAllowed(_),
         ) => {}
         Err(err) => {
             tracing::warn!(
@@ -1592,8 +1592,6 @@ fn evaluate_policy_statement(
 
     effect
 }
-
-const SIGNED_HEADER_UNSIGNED_ALLOWLIST: &[&str] = &["x-amz-content-sha256", "x-amz-date"];
 
 const PRESIGNED_UNSIGNED_HEADER_ALLOWLIST: &[&str] = &[
     "x-amz-content-sha256",
@@ -1921,9 +1919,7 @@ fn verify_sigv4_header(state: &AppState, req: &Request, auth_str: &str) -> AuthR
     }
     if let Some(unsigned) = req.headers().keys().find(|name| {
         let lower = name.as_str().to_ascii_lowercase();
-        lower.starts_with("x-amz-")
-            && !SIGNED_HEADER_UNSIGNED_ALLOWLIST.contains(&lower.as_str())
-            && !signed_lc.contains(&lower)
+        lower.starts_with("x-amz-") && !signed_lc.contains(&lower)
     }) {
         return AuthResult::Denied(S3Error::new(
             S3ErrorCode::SignatureDoesNotMatch,
