@@ -1555,7 +1555,7 @@ async fn retried_segmented_complete_keeps_live_segments() {
     assert_segmented_body_intact(&backend, "dup-mpu").await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_segmented_completes_keep_live_segments() {
     let (_dir, backend) = create_test_backend();
     let backend = std::sync::Arc::new(backend);
@@ -1578,7 +1578,7 @@ async fn concurrent_segmented_completes_keep_live_segments() {
             successes += 1;
         }
     }
-    assert!(successes >= 1);
+    assert_eq!(successes, 1);
     assert_segmented_body_intact(&backend, "race-mpu").await;
 }
 
@@ -1600,4 +1600,162 @@ async fn upload_part_after_abort_does_not_resurrect_upload() {
         .multipart_upload_dir("abort-mpu", &upload_id)
         .unwrap();
     assert!(!upload_dir.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_versioned_segmented_completes_commit_one_version() {
+    let (_dir, backend) = create_test_backend();
+    let backend = std::sync::Arc::new(backend);
+    let (upload_id, parts) = segmented_upload(&backend, "ver-race").await;
+    backend.set_versioning("ver-race", true).await.unwrap();
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let backend = backend.clone();
+        let upload_id = upload_id.clone();
+        let parts = parts.clone();
+        handles.push(tokio::spawn(async move {
+            backend
+                .complete_multipart("ver-race", &upload_id, &parts)
+                .await
+        }));
+    }
+    let mut successes = 0;
+    for handle in handles {
+        if handle.await.unwrap().is_ok() {
+            successes += 1;
+        }
+    }
+    assert_eq!(successes, 1);
+    let versions = backend
+        .list_object_versions("ver-race", "obj.bin")
+        .await
+        .unwrap();
+    assert!(versions.len() <= 1);
+    assert_segmented_body_intact(&backend, "ver-race").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn complete_failing_precondition_does_not_break_concurrent_complete() {
+    let (_dir, backend) = create_test_backend();
+    let backend = std::sync::Arc::new(backend);
+    let (upload_id, parts) = segmented_upload(&backend, "pre-race").await;
+
+    let mut handles = Vec::new();
+    for attempt in 0..4 {
+        let backend = backend.clone();
+        let upload_id = upload_id.clone();
+        let parts = parts.clone();
+        handles.push(tokio::spawn(async move {
+            let mut options = crate::traits::PutCommitOptions::default();
+            if attempt % 2 == 0 {
+                options.conditions.if_match = Some("\"no-such-etag\"".to_string());
+            }
+            backend
+                .complete_multipart_checked("pre-race", &upload_id, &parts, options)
+                .await
+                .map(|_| attempt)
+        }));
+    }
+    let mut winners = Vec::new();
+    for handle in handles {
+        if let Ok(attempt) = handle.await.unwrap() {
+            winners.push(attempt);
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    assert_eq!(winners[0] % 2, 1);
+    assert!(backend
+        .segments_bucket_root("pre-race")
+        .join(&upload_id)
+        .is_dir());
+    assert_segmented_body_intact(&backend, "pre-race").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_part_replacement_keeps_etag_consistent_with_bytes() {
+    for round in 0..8 {
+        let (_dir, backend) = create_test_backend();
+        let backend = std::sync::Arc::new(backend);
+        let bucket = format!("swap-race-{round}");
+        let (upload_id, parts) = segmented_upload(&backend, &bucket).await;
+
+        let uploader = {
+            let backend = backend.clone();
+            let bucket = bucket.clone();
+            let upload_id = upload_id.clone();
+            tokio::spawn(async move {
+                let part: AsyncReadStream = Box::pin(std::io::Cursor::new(vec![b'Z'; 3072]));
+                backend.upload_part(&bucket, &upload_id, 1, part).await
+            })
+        };
+        let completer = {
+            let backend = backend.clone();
+            let bucket = bucket.clone();
+            let upload_id = upload_id.clone();
+            tokio::spawn(async move {
+                backend
+                    .complete_multipart(&bucket, &upload_id, &parts)
+                    .await
+            })
+        };
+        let _ = uploader.await.unwrap();
+        let meta = completer.await.unwrap().unwrap();
+
+        let (_, mut stream) = backend.get_object(&bucket, "obj.bin").await.unwrap();
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body.len(), 6144);
+        let mut digests = Vec::new();
+        for chunk in body.chunks(3072) {
+            digests.extend_from_slice(&Md5::digest(chunk));
+        }
+        let expected = format!("{:x}-2", Md5::digest(&digests));
+        assert_eq!(
+            meta.etag.as_deref().map(|e| e.trim_matches('"')),
+            Some(expected.as_str())
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_abort_and_complete_leave_clean_state() {
+    for round in 0..8 {
+        let (_dir, backend) = create_test_backend();
+        let backend = std::sync::Arc::new(backend);
+        let bucket = format!("abort-race-{round}");
+        let (upload_id, parts) = segmented_upload(&backend, &bucket).await;
+
+        let aborter = {
+            let backend = backend.clone();
+            let bucket = bucket.clone();
+            let upload_id = upload_id.clone();
+            tokio::spawn(async move { backend.abort_multipart(&bucket, &upload_id).await })
+        };
+        let completer = {
+            let backend = backend.clone();
+            let bucket = bucket.clone();
+            let upload_id = upload_id.clone();
+            tokio::spawn(async move {
+                backend
+                    .complete_multipart(&bucket, &upload_id, &parts)
+                    .await
+            })
+        };
+        aborter.await.unwrap().unwrap();
+        let completed = completer.await.unwrap();
+
+        assert!(!backend
+            .multipart_upload_dir(&bucket, &upload_id)
+            .unwrap()
+            .exists());
+        let segment_dir = backend.segments_bucket_root(&bucket).join(&upload_id);
+        if completed.is_ok() {
+            assert!(segment_dir.is_dir());
+            assert_segmented_body_intact(&backend, &bucket).await;
+        } else {
+            assert!(!segment_dir.exists());
+            assert!(backend.get_object(&bucket, "obj.bin").await.is_err());
+        }
+    }
 }

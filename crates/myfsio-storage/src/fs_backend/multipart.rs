@@ -420,28 +420,27 @@ impl FsStorageBackend {
                     )));
                 }
             }
-            let quota_lock = self.quota_lock_if_configured(&prepared.bucket);
-            let _quota_guard = quota_lock.as_ref().map(|lock| lock.lock());
-            let _object_guard = self
-                .get_object_lock(&prepared.bucket, &prepared.object_key)
-                .write();
-            self.finalize_put_sync(
-                &prepared.bucket,
-                &prepared.object_key,
-                transformed_path,
-                prepared.composite_etag.clone(),
-                stored_size,
-                Some(metadata),
-                &options,
-            )
-        });
-
-        if result.is_ok() {
+            let committed = {
+                let quota_lock = self.quota_lock_if_configured(&prepared.bucket);
+                let _quota_guard = quota_lock.as_ref().map(|lock| lock.lock());
+                let _object_guard = self
+                    .get_object_lock(&prepared.bucket, &prepared.object_key)
+                    .write();
+                self.finalize_put_sync(
+                    &prepared.bucket,
+                    &prepared.object_key,
+                    transformed_path,
+                    prepared.composite_etag.clone(),
+                    stored_size,
+                    Some(metadata),
+                    &options,
+                )?
+            };
             #[cfg(any(test, feature = "failpoints"))]
             crate::failpoints::hit(&self.root, "mpu:after-commit").map_err(StorageError::Io)?;
-            let _guard = upload_lock.lock();
             let _ = std::fs::remove_dir_all(upload_dir);
-        }
+            Ok(committed)
+        });
         result
     }
 }

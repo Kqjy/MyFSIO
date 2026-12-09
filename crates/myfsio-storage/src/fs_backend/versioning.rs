@@ -330,6 +330,7 @@ impl FsStorageBackend {
         &self,
         bucket_name: &str,
         key: &str,
+        keep_segments: Option<&str>,
     ) -> std::io::Result<Option<VersionMutation>> {
         let (manifest_path, data_path) = self.version_record_paths(bucket_name, key, "null");
         let record = std::fs::read_to_string(&manifest_path)
@@ -354,7 +355,9 @@ impl FsStorageBackend {
                     .and_then(Value::as_str)
                     .map(str::to_string)
             }) {
-                self.release_segment_dir(bucket_name, &seg_id);
+                if Some(seg_id.as_str()) != keep_segments {
+                    self.release_segment_dir(bucket_name, &seg_id);
+                }
             }
             Self::safe_unlink(&manifest_path)?;
         }

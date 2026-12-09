@@ -691,6 +691,18 @@ impl FsStorageBackend {
             let old_segments = existing_meta
                 .get(crate::segments::META_KEY_SEGMENTS)
                 .cloned();
+            let would_archive = match versioning_status {
+                VersioningStatus::Enabled => true,
+                VersioningStatus::Suspended => existing_meta
+                    .get("__version_id__")
+                    .is_some_and(|vid| !vid.is_empty() && vid.as_str() != "null"),
+                VersioningStatus::Disabled => false,
+            };
+            if would_archive && new_segments.is_some() && old_segments == new_segments {
+                return Err(StorageError::PreconditionFailed(
+                    "Multipart upload was already completed".to_string(),
+                ));
+            }
             match versioning_status {
                 VersioningStatus::Enabled => {
                     if let Some(mutation) = self
@@ -850,7 +862,7 @@ impl FsStorageBackend {
 
         if matches!(versioning_status, VersioningStatus::Suspended) {
             if let Some(mutation) = self
-                .purge_archived_null_version_sync(bucket_name, key)
+                .purge_archived_null_version_sync(bucket_name, key, new_segments.as_deref())
                 .map_err(StorageError::Io)?
             {
                 version_mutations.push(mutation);

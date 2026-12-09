@@ -1455,8 +1455,11 @@ impl crate::traits::StorageEngine for FsStorageBackend {
         parts: &[PartInfo],
         options: crate::traits::PutCommitOptions,
     ) -> StorageResult<ObjectMeta> {
-        let (upload_dir, manifest, tmp_dir) = run_blocking(|| {
-            let upload_dir = self.multipart_upload_dir(bucket, upload_id)?;
+        let upload_dir = self.multipart_upload_dir(bucket, upload_id)?;
+        let upload_lock =
+            self.get_meta_index_lock(&upload_dir.join(".manifest.lock").to_string_lossy());
+        run_blocking(|| {
+            let _upload_guard = upload_lock.lock();
             let manifest_path = upload_dir.join(MANIFEST_FILE);
             if !manifest_path.exists() {
                 return Err(StorageError::UploadNotFound(upload_id.to_string()));
@@ -1471,331 +1474,15 @@ impl crate::traits::StorageEngine for FsStorageBackend {
 
             let tmp_dir = self.tmp_dir();
             std::fs::create_dir_all(&tmp_dir).map_err(StorageError::Io)?;
-            Ok((upload_dir, manifest, tmp_dir))
-        })?;
-
-        let object_key = manifest.object_key.clone();
-        let metadata: HashMap<String, String> = manifest.metadata.clone();
-        let tmp_path = tmp_dir.join(format!("{}.tmp", Uuid::new_v4()));
-
-        let chunk_size = self.stream_chunk_size;
-        let part_infos: Vec<PartInfo> = parts.to_vec();
-        let upload_dir_owned = upload_dir.clone();
-        let tmp_path_owned = tmp_path.clone();
-        let manifest_parts = manifest.parts.clone();
-
-        let segments_allowed = self.multipart_layout == MultipartLayout::Segments
-            && part_infos.len() >= 2
-            && !metadata.contains_key(MULTIPART_PENDING_SSE_ALG)
-            && !metadata.contains_key(MULTIPART_PENDING_SSE_KMS_KEY)
-            && !metadata.contains_key(MULTIPART_PENDING_SSE_C_KEY)
-            && !metadata.contains_key(MPU_SSE_C_MARKER);
-        let segment_dir = self.segments_bucket_root(bucket).join(upload_id);
-        let segment_dir_after = segment_dir.clone();
-        let segment_id = upload_id.to_string();
-        let upload_lock =
-            self.get_meta_index_lock(&upload_dir.join(".manifest.lock").to_string_lossy());
-        #[cfg(any(test, feature = "failpoints"))]
-        let fp_root = self.root.clone();
-
-        let assemble_res = tokio::task::spawn_blocking(
-            move || -> StorageResult<(String, u64, Vec<u64>, Option<String>)> {
-                use std::io::Read;
-                let mut md5_digest_concat = Vec::with_capacity(part_infos.len() * 16);
-                let mut total_size: u64 = 0;
-                let mut part_sizes: Vec<u64> = Vec::with_capacity(part_infos.len());
-
-                for (ordinal, part_info) in part_infos.iter().enumerate() {
-                    let part_file =
-                        upload_dir_owned.join(format!("part-{:05}.part", part_info.part_number));
-                    let seg_file =
-                        segment_dir.join(crate::segments::SegmentSet::seg_file_name(ordinal));
-                    let source_file = if part_file.exists() {
-                        part_file
-                    } else if segments_allowed && seg_file.is_file() {
-                        seg_file
-                    } else {
-                        return Err(StorageError::InvalidObjectKey(format!(
-                            "Part {} not found",
-                            part_info.part_number
-                        )));
-                    };
-                    let file_size = std::fs::metadata(&source_file)
-                        .map_err(StorageError::Io)?
-                        .len();
-                    let proven_digest = manifest_parts
-                        .get(&part_info.part_number)
-                        .filter(|record| {
-                            FsStorageBackend::part_record_describes_file(
-                                record,
-                                &source_file,
-                                file_size,
-                            )
-                        })
-                        .and_then(|record| parse_md5_hex(&record.etag));
-                    match proven_digest {
-                        Some(digest) => {
-                            md5_digest_concat.extend_from_slice(&digest);
-                        }
-                        None => {
-                            let reader =
-                                std::fs::File::open(&source_file).map_err(StorageError::Io)?;
-                            let mut reader = std::io::BufReader::with_capacity(chunk_size, reader);
-                            let mut part_hasher = Md5::new();
-                            let mut buf = vec![0u8; chunk_size];
-                            loop {
-                                let n = reader.read(&mut buf).map_err(StorageError::Io)?;
-                                if n == 0 {
-                                    break;
-                                }
-                                part_hasher.update(&buf[..n]);
-                            }
-                            md5_digest_concat.extend_from_slice(&part_hasher.finalize());
-                        }
-                    }
-                    part_sizes.push(file_size);
-                    total_size += file_size;
-                }
-
-                let mut composite_hasher = Md5::new();
-                composite_hasher.update(&md5_digest_concat);
-                let etag = format!("{:x}-{}", composite_hasher.finalize(), part_infos.len());
-
-                if part_infos.len() == 1 {
-                    let part_file = upload_dir_owned
-                        .join(format!("part-{:05}.part", part_infos[0].part_number));
-                    #[cfg(any(test, feature = "failpoints"))]
-                    crate::failpoints::hit(&fp_root, "mpu:assembly-move")
-                        .map_err(StorageError::Io)?;
-                    if std::fs::rename(&part_file, &tmp_path_owned).is_err() {
-                        std::fs::copy(&part_file, &tmp_path_owned).map_err(StorageError::Io)?;
-                    }
-                    return Ok((etag, total_size, part_sizes, None));
-                }
-
-                if segments_allowed && total_size >= crate::segments::SEGMENT_MIN_TOTAL {
-                    let _guard = upload_lock.lock();
-                    if !upload_dir_owned.join(MANIFEST_FILE).is_file() {
-                        return Err(StorageError::UploadNotFound(segment_id.clone()));
-                    }
-                    for (part_info, expected) in part_infos.iter().zip(&part_sizes) {
-                        let part_file = upload_dir_owned
-                            .join(format!("part-{:05}.part", part_info.part_number));
-                        if let Ok(current) = std::fs::metadata(&part_file) {
-                            if current.len() != *expected {
-                                return Err(StorageError::PreconditionFailed(format!(
-                                    "Part {} changed while completing the multipart upload",
-                                    part_info.part_number
-                                )));
-                            }
-                        }
-                    }
-                    std::fs::create_dir_all(&segment_dir).map_err(StorageError::Io)?;
-                    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(part_infos.len());
-                    let mut move_err: Option<std::io::Error> = None;
-                    for (ordinal, part_info) in part_infos.iter().enumerate() {
-                        let part_file = upload_dir_owned
-                            .join(format!("part-{:05}.part", part_info.part_number));
-                        let seg_file =
-                            segment_dir.join(crate::segments::SegmentSet::seg_file_name(ordinal));
-                        #[cfg(any(test, feature = "failpoints"))]
-                        if let Err(error) = crate::failpoints::hit(&fp_root, "mpu:segment-move") {
-                            move_err = Some(error);
-                            break;
-                        }
-                        match std::fs::rename(&part_file, &seg_file) {
-                            Ok(()) => moved.push((seg_file, part_file)),
-                            Err(e) => {
-                                if seg_file.is_file() && !part_file.exists() {
-                                    continue;
-                                }
-                                move_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(e) = move_err {
-                        for (seg_file, part_file) in moved.into_iter().rev() {
-                            let _ = std::fs::rename(&seg_file, &part_file);
-                        }
-                        let _ = std::fs::remove_dir(&segment_dir);
-                        return Err(StorageError::Io(e));
-                    }
-
-                    let header = crate::segments::StubHeader::new(
-                        segment_id.clone(),
-                        part_sizes.clone(),
-                        etag.clone(),
-                    );
-                    #[cfg(any(test, feature = "failpoints"))]
-                    let stub_result = crate::failpoints::hit(&fp_root, "mpu:segment-stub-write")
-                        .and_then(|()| crate::segments::write_stub(&tmp_path_owned, &header));
-                    #[cfg(not(any(test, feature = "failpoints")))]
-                    let stub_result = crate::segments::write_stub(&tmp_path_owned, &header);
-                    if let Err(e) = stub_result {
-                        for (seg_file, part_file) in moved.into_iter().rev() {
-                            let _ = std::fs::rename(&seg_file, &part_file);
-                        }
-                        let _ = std::fs::remove_dir(&segment_dir);
-                        return Err(StorageError::Io(e));
-                    }
-                    let fsync_result = (|| -> std::io::Result<()> {
-                        #[cfg(any(test, feature = "failpoints"))]
-                        crate::failpoints::hit(&fp_root, "mpu:segment-dir-fsync")?;
-                        Self::fsync_dir(&segment_dir)?;
-                        if let Some(parent) = segment_dir.parent() {
-                            Self::fsync_dir(parent)?;
-                            if let Some(grandparent) = parent.parent() {
-                                Self::fsync_dir(grandparent)?;
-                            }
-                        }
-                        Ok(())
-                    })();
-                    if let Err(e) = fsync_result {
-                        let _ = std::fs::remove_file(&tmp_path_owned);
-                        for (seg_file, part_file) in moved.into_iter().rev() {
-                            let _ = std::fs::rename(&seg_file, &part_file);
-                        }
-                        let _ = std::fs::remove_dir(&segment_dir);
-                        return Err(StorageError::Io(e));
-                    }
-                    return Ok((etag, total_size, part_sizes, Some(segment_id)));
-                }
-
-                let mut out_file =
-                    std::fs::File::create(&tmp_path_owned).map_err(StorageError::Io)?;
-                for (ordinal, (part_info, expected)) in
-                    part_infos.iter().zip(&part_sizes).enumerate()
-                {
-                    let part_file =
-                        upload_dir_owned.join(format!("part-{:05}.part", part_info.part_number));
-                    let seg_file =
-                        segment_dir.join(crate::segments::SegmentSet::seg_file_name(ordinal));
-                    let source_file = if part_file.exists() {
-                        part_file
-                    } else {
-                        seg_file
-                    };
-                    let mut src = std::fs::File::open(&source_file).map_err(StorageError::Io)?;
-                    #[cfg(any(test, feature = "failpoints"))]
-                    crate::failpoints::hit(&fp_root, "mpu:during-assembly")
-                        .map_err(StorageError::Io)?;
-                    let copied =
-                        std::io::copy(&mut src, &mut out_file).map_err(StorageError::Io)?;
-                    if copied != *expected {
-                        return Err(StorageError::Internal(format!(
-                            "Part {} changed while completing the multipart upload",
-                            part_info.part_number
-                        )));
-                    }
-                }
-                #[cfg(any(test, feature = "failpoints"))]
-                crate::failpoints::hit(&fp_root, "mpu:assembly-sync").map_err(StorageError::Io)?;
-                out_file.sync_all().map_err(StorageError::Io)?;
-                Ok((etag, total_size, part_sizes, None))
-            },
-        )
-        .await;
-
-        let (etag, total_size, part_sizes, segmented_as) = match assemble_res {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(e);
-            }
-            Err(join) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(StorageError::Io(std::io::Error::other(join)));
-            }
-        };
-
-        let mut metadata = metadata;
-        metadata.insert(
-            META_KEY_PART_SIZES.to_string(),
-            encode_part_sizes(&part_sizes),
-        );
-        if let Some(ref seg_id) = segmented_as {
-            metadata.insert(
-                crate::segments::META_KEY_SEGMENTS.to_string(),
-                seg_id.clone(),
-            );
-        }
-
-        #[cfg(any(test, feature = "failpoints"))]
-        run_blocking(|| -> StorageResult<()> {
-            if let Err(err) = crate::failpoints::hit(&self.root, "mpu:before-finalize") {
-                let _ = std::fs::remove_file(&tmp_path);
-                if let Some(ref seg_id) = segmented_as {
-                    let seg_dir = self.segments_bucket_root(bucket).join(seg_id);
-                    for (ordinal, part_info) in parts.iter().enumerate() {
-                        let seg_file =
-                            seg_dir.join(crate::segments::SegmentSet::seg_file_name(ordinal));
-                        let part_file =
-                            upload_dir.join(format!("part-{:05}.part", part_info.part_number));
-                        let _ = std::fs::rename(&seg_file, &part_file);
-                    }
-                    let _ = std::fs::remove_dir(&seg_dir);
-                }
-                return Err(StorageError::Io(err));
-            }
-            Ok(())
-        })?;
-
-        let upload_lock =
-            self.get_meta_index_lock(&upload_dir.join(".manifest.lock").to_string_lossy());
-        run_blocking(|| {
-            let _upload_guard = upload_lock.lock();
-            if !upload_dir.join(MANIFEST_FILE).is_file() {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(StorageError::UploadNotFound(upload_id.to_string()));
-            }
-            let result = {
-                let quota_lock = self.quota_lock_if_configured(bucket);
-                let _quota_guard = quota_lock.as_ref().map(|lock| lock.lock());
-                let _guard = self.get_object_lock(bucket, &object_key).write();
-                self.finalize_put_sync(
-                    bucket,
-                    &object_key,
-                    &tmp_path,
-                    etag,
-                    total_size,
-                    Some(metadata),
-                    &options,
-                )
-            };
-
-            match result {
-                Ok(obj) => {
-                    let _ = std::fs::remove_dir_all(&upload_dir);
-                    if segmented_as.is_none() {
-                        let _ = std::fs::remove_dir_all(&segment_dir_after);
-                    }
-                    Ok(obj)
-                }
-                Err(e) => {
-                    if parts.len() == 1 && tmp_path.exists() {
-                        let part_file =
-                            upload_dir.join(format!("part-{:05}.part", parts[0].part_number));
-                        if std::fs::rename(&tmp_path, &part_file).is_err() {
-                            let _ = std::fs::remove_file(&tmp_path);
-                        }
-                    } else {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        if let Some(ref seg_id) = segmented_as {
-                            let seg_dir = self.segments_bucket_root(bucket).join(seg_id);
-                            for (ordinal, part_info) in parts.iter().enumerate() {
-                                let seg_file = seg_dir
-                                    .join(crate::segments::SegmentSet::seg_file_name(ordinal));
-                                let part_file = upload_dir
-                                    .join(format!("part-{:05}.part", part_info.part_number));
-                                let _ = std::fs::rename(&seg_file, &part_file);
-                            }
-                            let _ = std::fs::remove_dir(&seg_dir);
-                        }
-                    }
-                    Err(e)
-                }
-            }
+            self.complete_multipart_locked(
+                bucket,
+                upload_id,
+                parts,
+                options,
+                &upload_dir,
+                manifest,
+                &tmp_dir,
+            )
         })
     }
 
@@ -2167,5 +1854,302 @@ impl crate::traits::StorageEngine for FsStorageBackend {
                 .unwrap_or_default();
             Ok(tags)
         })
+    }
+}
+
+impl FsStorageBackend {
+    #[allow(clippy::too_many_arguments)]
+    fn complete_multipart_locked(
+        &self,
+        bucket: &str,
+        upload_id: &str,
+        parts: &[PartInfo],
+        options: crate::traits::PutCommitOptions,
+        upload_dir: &Path,
+        manifest: MultipartManifest,
+        tmp_dir: &Path,
+    ) -> StorageResult<ObjectMeta> {
+        let object_key = manifest.object_key.clone();
+        let mut metadata: HashMap<String, String> = manifest.metadata.clone();
+        let tmp_path = tmp_dir.join(format!("{}.tmp", Uuid::new_v4()));
+        let chunk_size = self.stream_chunk_size;
+        let part_infos = parts;
+        let manifest_parts = &manifest.parts;
+        let segments_allowed = self.multipart_layout == MultipartLayout::Segments
+            && part_infos.len() >= 2
+            && !metadata.contains_key(MULTIPART_PENDING_SSE_ALG)
+            && !metadata.contains_key(MULTIPART_PENDING_SSE_KMS_KEY)
+            && !metadata.contains_key(MULTIPART_PENDING_SSE_C_KEY)
+            && !metadata.contains_key(MPU_SSE_C_MARKER);
+        let segment_dir = self.segments_bucket_root(bucket).join(upload_id);
+        let segment_id = upload_id.to_string();
+        #[cfg(any(test, feature = "failpoints"))]
+        let fp_root = self.root.clone();
+
+        type Assembled = (
+            String,
+            u64,
+            Vec<u64>,
+            Option<String>,
+            Vec<(PathBuf, PathBuf)>,
+        );
+        let assemble = || -> StorageResult<Assembled> {
+            use std::io::Read;
+            let mut md5_digest_concat = Vec::with_capacity(part_infos.len() * 16);
+            let mut total_size: u64 = 0;
+            let mut part_sizes: Vec<u64> = Vec::with_capacity(part_infos.len());
+
+            for (ordinal, part_info) in part_infos.iter().enumerate() {
+                let part_file = upload_dir.join(format!("part-{:05}.part", part_info.part_number));
+                let seg_file =
+                    segment_dir.join(crate::segments::SegmentSet::seg_file_name(ordinal));
+                let source_file = if part_file.exists() {
+                    part_file
+                } else if segments_allowed && seg_file.is_file() {
+                    seg_file
+                } else {
+                    return Err(StorageError::InvalidObjectKey(format!(
+                        "Part {} not found",
+                        part_info.part_number
+                    )));
+                };
+                let file_size = std::fs::metadata(&source_file)
+                    .map_err(StorageError::Io)?
+                    .len();
+                let proven_digest = manifest_parts
+                    .get(&part_info.part_number)
+                    .filter(|record| {
+                        FsStorageBackend::part_record_describes_file(
+                            record,
+                            &source_file,
+                            file_size,
+                        )
+                    })
+                    .and_then(|record| parse_md5_hex(&record.etag));
+                match proven_digest {
+                    Some(digest) => {
+                        md5_digest_concat.extend_from_slice(&digest);
+                    }
+                    None => {
+                        let reader = std::fs::File::open(&source_file).map_err(StorageError::Io)?;
+                        let mut reader = std::io::BufReader::with_capacity(chunk_size, reader);
+                        let mut part_hasher = Md5::new();
+                        let mut buf = vec![0u8; chunk_size];
+                        loop {
+                            let n = reader.read(&mut buf).map_err(StorageError::Io)?;
+                            if n == 0 {
+                                break;
+                            }
+                            part_hasher.update(&buf[..n]);
+                        }
+                        md5_digest_concat.extend_from_slice(&part_hasher.finalize());
+                    }
+                }
+                part_sizes.push(file_size);
+                total_size += file_size;
+            }
+
+            let mut composite_hasher = Md5::new();
+            composite_hasher.update(&md5_digest_concat);
+            let etag = format!("{:x}-{}", composite_hasher.finalize(), part_infos.len());
+
+            if part_infos.len() == 1 {
+                let part_file =
+                    upload_dir.join(format!("part-{:05}.part", part_infos[0].part_number));
+                #[cfg(any(test, feature = "failpoints"))]
+                crate::failpoints::hit(&fp_root, "mpu:assembly-move").map_err(StorageError::Io)?;
+                if std::fs::rename(&part_file, &tmp_path).is_err() {
+                    std::fs::copy(&part_file, &tmp_path).map_err(StorageError::Io)?;
+                }
+                return Ok((etag, total_size, part_sizes, None, Vec::new()));
+            }
+
+            if segments_allowed && total_size >= crate::segments::SEGMENT_MIN_TOTAL {
+                for (part_info, expected) in part_infos.iter().zip(&part_sizes) {
+                    let part_file =
+                        upload_dir.join(format!("part-{:05}.part", part_info.part_number));
+                    if let Ok(current) = std::fs::metadata(&part_file) {
+                        if current.len() != *expected {
+                            return Err(StorageError::PreconditionFailed(format!(
+                                "Part {} changed while completing the multipart upload",
+                                part_info.part_number
+                            )));
+                        }
+                    }
+                }
+                std::fs::create_dir_all(&segment_dir).map_err(StorageError::Io)?;
+                let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(part_infos.len());
+                let mut move_err: Option<std::io::Error> = None;
+                for (ordinal, part_info) in part_infos.iter().enumerate() {
+                    let part_file =
+                        upload_dir.join(format!("part-{:05}.part", part_info.part_number));
+                    let seg_file =
+                        segment_dir.join(crate::segments::SegmentSet::seg_file_name(ordinal));
+                    #[cfg(any(test, feature = "failpoints"))]
+                    if let Err(error) = crate::failpoints::hit(&fp_root, "mpu:segment-move") {
+                        move_err = Some(error);
+                        break;
+                    }
+                    match std::fs::rename(&part_file, &seg_file) {
+                        Ok(()) => moved.push((seg_file, part_file)),
+                        Err(e) => {
+                            if seg_file.is_file() && !part_file.exists() {
+                                continue;
+                            }
+                            move_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = move_err {
+                    for (seg_file, part_file) in moved.into_iter().rev() {
+                        let _ = std::fs::rename(&seg_file, &part_file);
+                    }
+                    let _ = std::fs::remove_dir(&segment_dir);
+                    return Err(StorageError::Io(e));
+                }
+
+                let header = crate::segments::StubHeader::new(
+                    segment_id.clone(),
+                    part_sizes.clone(),
+                    etag.clone(),
+                );
+                #[cfg(any(test, feature = "failpoints"))]
+                let stub_result = crate::failpoints::hit(&fp_root, "mpu:segment-stub-write")
+                    .and_then(|()| crate::segments::write_stub(&tmp_path, &header));
+                #[cfg(not(any(test, feature = "failpoints")))]
+                let stub_result = crate::segments::write_stub(&tmp_path, &header);
+                if let Err(e) = stub_result {
+                    for (seg_file, part_file) in moved.into_iter().rev() {
+                        let _ = std::fs::rename(&seg_file, &part_file);
+                    }
+                    let _ = std::fs::remove_dir(&segment_dir);
+                    return Err(StorageError::Io(e));
+                }
+                let fsync_result = (|| -> std::io::Result<()> {
+                    #[cfg(any(test, feature = "failpoints"))]
+                    crate::failpoints::hit(&fp_root, "mpu:segment-dir-fsync")?;
+                    Self::fsync_dir(&segment_dir)?;
+                    if let Some(parent) = segment_dir.parent() {
+                        Self::fsync_dir(parent)?;
+                        if let Some(grandparent) = parent.parent() {
+                            Self::fsync_dir(grandparent)?;
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = fsync_result {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    for (seg_file, part_file) in moved.into_iter().rev() {
+                        let _ = std::fs::rename(&seg_file, &part_file);
+                    }
+                    let _ = std::fs::remove_dir(&segment_dir);
+                    return Err(StorageError::Io(e));
+                }
+                return Ok((
+                    etag,
+                    total_size,
+                    part_sizes,
+                    Some(segment_id.clone()),
+                    moved,
+                ));
+            }
+
+            let mut out_file = std::fs::File::create(&tmp_path).map_err(StorageError::Io)?;
+            for (ordinal, (part_info, expected)) in part_infos.iter().zip(&part_sizes).enumerate() {
+                let part_file = upload_dir.join(format!("part-{:05}.part", part_info.part_number));
+                let seg_file =
+                    segment_dir.join(crate::segments::SegmentSet::seg_file_name(ordinal));
+                let source_file = if part_file.exists() {
+                    part_file
+                } else {
+                    seg_file
+                };
+                let mut src = std::fs::File::open(&source_file).map_err(StorageError::Io)?;
+                #[cfg(any(test, feature = "failpoints"))]
+                crate::failpoints::hit(&fp_root, "mpu:during-assembly")
+                    .map_err(StorageError::Io)?;
+                let copied = std::io::copy(&mut src, &mut out_file).map_err(StorageError::Io)?;
+                if copied != *expected {
+                    return Err(StorageError::Internal(format!(
+                        "Part {} changed while completing the multipart upload",
+                        part_info.part_number
+                    )));
+                }
+            }
+            #[cfg(any(test, feature = "failpoints"))]
+            crate::failpoints::hit(&fp_root, "mpu:assembly-sync").map_err(StorageError::Io)?;
+            out_file.sync_all().map_err(StorageError::Io)?;
+            Ok((etag, total_size, part_sizes, None, Vec::new()))
+        };
+
+        let (etag, total_size, part_sizes, segmented_as, moved) = match assemble() {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+
+        metadata.insert(
+            META_KEY_PART_SIZES.to_string(),
+            encode_part_sizes(&part_sizes),
+        );
+        if let Some(ref seg_id) = segmented_as {
+            metadata.insert(
+                crate::segments::META_KEY_SEGMENTS.to_string(),
+                seg_id.clone(),
+            );
+        }
+
+        let roll_back = |moved: Vec<(PathBuf, PathBuf)>| {
+            if parts.len() == 1 && tmp_path.exists() {
+                let part_file = upload_dir.join(format!("part-{:05}.part", parts[0].part_number));
+                if part_file.exists() || std::fs::rename(&tmp_path, &part_file).is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+                return;
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+            for (seg_file, part_file) in moved.into_iter().rev() {
+                let _ = std::fs::rename(&seg_file, &part_file);
+            }
+            let _ = std::fs::remove_dir(&segment_dir);
+        };
+
+        #[cfg(any(test, feature = "failpoints"))]
+        if let Err(err) = crate::failpoints::hit(&self.root, "mpu:before-finalize") {
+            roll_back(moved);
+            return Err(StorageError::Io(err));
+        }
+
+        let result = {
+            let quota_lock = self.quota_lock_if_configured(bucket);
+            let _quota_guard = quota_lock.as_ref().map(|lock| lock.lock());
+            let _guard = self.get_object_lock(bucket, &object_key).write();
+            self.finalize_put_sync(
+                bucket,
+                &object_key,
+                &tmp_path,
+                etag,
+                total_size,
+                Some(metadata),
+                &options,
+            )
+        };
+
+        match result {
+            Ok(obj) => {
+                let _ = std::fs::remove_dir_all(upload_dir);
+                if segmented_as.is_none() {
+                    let _ = std::fs::remove_dir_all(&segment_dir);
+                }
+                Ok(obj)
+            }
+            Err(e) => {
+                roll_back(moved);
+                Err(e)
+            }
+        }
     }
 }

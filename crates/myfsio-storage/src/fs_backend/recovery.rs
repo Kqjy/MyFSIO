@@ -394,7 +394,7 @@ impl FsStorageBackend {
             .lock()
             .pop(&(bucket.clone(), key.clone()));
         if matches!(versioning_status, VersioningStatus::Suspended) {
-            self.purge_archived_null_version_sync(&bucket, &key)?;
+            self.purge_archived_null_version_sync(&bucket, &key, None)?;
         }
         let release_old = match versioning_status {
             VersioningStatus::Disabled => true,
