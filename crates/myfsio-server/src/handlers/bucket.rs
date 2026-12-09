@@ -35,7 +35,7 @@ async fn visible_buckets(
     let Some(principal) = principal else {
         return Vec::new();
     };
-    let ctx = myfsio_auth::policy::RequestContext::for_principal(Some(principal));
+    let ctx = crate::middleware::current_request_context(Some(principal));
     if state.iam.authorize_with_context(
         principal,
         None,
@@ -48,7 +48,9 @@ async fn visible_buckets(
     }
     let mut visible = Vec::new();
     for bucket in buckets {
-        if crate::middleware::ui_can_see_bucket(state, principal, &bucket.name).await {
+        if crate::middleware::can_see_bucket_with_context(state, principal, &bucket.name, &ctx)
+            .await
+        {
             visible.push(bucket);
         }
     }

@@ -8,7 +8,7 @@ pub(crate) mod sha_body;
 pub use auth::{
     auth_layer, ui_authorize, ui_authorize_list, ui_can_see_bucket, virtual_host_rewrite_layer,
 };
-pub(crate) use auth::{authorize_action, current_request_context};
+pub(crate) use auth::{authorize_action, can_see_bucket_with_context, current_request_context};
 pub use auth::{StreamingPayloadVariant, StreamingSigV4Context};
 pub use bucket_cors::bucket_cors_layer;
 pub(crate) use byte_count::{count_streamed_bytes, response_bytes_out};

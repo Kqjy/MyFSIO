@@ -1067,13 +1067,22 @@ pub async fn ui_authorize_list(
 
 pub async fn ui_can_see_bucket(state: &AppState, principal: &Principal, bucket: &str) -> bool {
     let ctx = RequestContext::for_principal(Some(principal));
+    can_see_bucket_with_context(state, principal, bucket, &ctx).await
+}
+
+pub(crate) async fn can_see_bucket_with_context(
+    state: &AppState,
+    principal: &Principal,
+    bucket: &str,
+    ctx: &RequestContext,
+) -> bool {
     let iam_allowed = state.iam.authorize_with_context(
         principal,
         Some(bucket),
         "list",
         Some("s3:ListBucket"),
         None,
-        &ctx,
+        ctx,
     );
     let policy_decision = evaluate_bucket_policy(
         state,
@@ -1083,7 +1092,7 @@ pub async fn ui_can_see_bucket(state: &AppState, principal: &Principal, bucket: 
         Some("s3:ListBucket"),
         None,
         None,
-        &ctx,
+        ctx,
     )
     .await;
 

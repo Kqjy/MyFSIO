@@ -18219,3 +18219,103 @@ async fn test_post_form_rejects_deeply_nested_raw_value_policy() {
         resp.status()
     );
 }
+
+#[tokio::test]
+async fn test_list_buckets_uses_request_context_for_conditions() {
+    let user = |id: &str, key: &str, secret: &str, policies: serde_json::Value| {
+        serde_json::json!({
+            "user_id": id,
+            "display_name": id,
+            "enabled": true,
+            "access_keys": [{"access_key": key, "secret_key": secret, "status": "active"}],
+            "policies": policies
+        })
+    };
+    let (app, _tmp) = test_app_with_iam(serde_json::json!({
+        "version": 2,
+        "users": [
+            user("u-admin", TEST_ACCESS_KEY, TEST_SECRET_KEY, serde_json::json!([{"bucket": "*", "actions": ["*"], "prefix": "*"}])),
+            user("u-ipallow", "IPALLOW", "SECRET", serde_json::json!([{
+                "bucket": "*", "actions": ["list"], "prefix": "*",
+                "condition": {"IpAddress": {"aws:SourceIp": "10.0.0.0/8"}}
+            }])),
+            user("u-tlsdeny", "TLSDENY", "SECRET", serde_json::json!([
+                {"bucket": "*", "actions": ["list"], "prefix": "*"},
+                {"bucket": "*", "actions": ["list"], "prefix": "*", "effect": "Deny",
+                 "condition": {"Bool": {"aws:SecureTransport": "false"}}}
+            ])),
+            user("u-ipdeny", "IPDENY", "SECRET", serde_json::json!([
+                {"bucket": "*", "actions": ["list"], "prefix": "*"},
+                {"bucket": "*", "actions": ["list"], "prefix": "*", "effect": "Deny",
+                 "condition": {"IpAddress": {"aws:SourceIp": "203.0.113.0/24"}}}
+            ]))
+        ]
+    }));
+
+    for bucket in ["bucket-a", "bucket-b"] {
+        let resp = app
+            .clone()
+            .oneshot(signed_request(
+                Method::PUT,
+                &format!("/{}", bucket),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let get = |uri: &str, key: &str, ip: [u8; 4]| {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header("x-access-key", key)
+            .header("x-secret-key", "SECRET")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                ip, 40000,
+            ))));
+        req
+    };
+
+    let list = |resp: axum::response::Response| async move {
+        let status = resp.status();
+        let body = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        (status, body)
+    };
+
+    let (status, body) = list(
+        app.clone()
+            .oneshot(get("/", "IPALLOW", [10, 0, 0, 5]))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("<Name>bucket-a</Name>"), "{body}");
+    assert!(body.contains("<Name>bucket-b</Name>"), "{body}");
+
+    for (key, ip) in [("TLSDENY", [10, 0, 0, 5]), ("IPDENY", [203, 0, 113, 7])] {
+        let (status, body) = list(app.clone().oneshot(get("/", key, ip)).await.unwrap()).await;
+        assert!(
+            status == StatusCode::FORBIDDEN || !body.contains("bucket-"),
+            "{key}: {status} {body}"
+        );
+        let resp = app
+            .clone()
+            .oneshot(get("/bucket-a", key, ip))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{key}");
+    }
+}
