@@ -331,13 +331,16 @@ pub(super) fn require_sse_c_key_match(
         }
         Err(resp) => return Err(resp),
     };
-    if let Some(stored_md5) = stored_metadata.get(SSE_C_KEY_MD5_META) {
-        if !constant_time_eq(sse_c_key_md5(&provided).as_bytes(), stored_md5.as_bytes()) {
-            return Err(s3_error_response(S3Error::new(
-                S3ErrorCode::AccessDenied,
-                "The SSE-C customer key does not match the key used to encrypt this object",
-            )));
-        }
+    let matches = stored_metadata
+        .get(SSE_C_KEY_MD5_META)
+        .is_some_and(|stored_md5| {
+            constant_time_eq(sse_c_key_md5(&provided).as_bytes(), stored_md5.as_bytes())
+        });
+    if !matches {
+        return Err(s3_error_response(S3Error::new(
+            S3ErrorCode::AccessDenied,
+            "The SSE-C customer key does not match the key used to encrypt this object",
+        )));
     }
     Ok(())
 }

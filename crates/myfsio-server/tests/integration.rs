@@ -20863,3 +20863,86 @@ async fn test_post_form_encrypted_invalid_key_leaves_no_temp_files() {
         .unwrap_or_default();
     assert!(leftovers.is_empty(), "leaked temp files: {:?}", leftovers);
 }
+
+#[tokio::test]
+async fn test_sse_c_copy_destination_rejects_wrong_customer_key() {
+    let (app, _tmp) = test_app_sse_c().await;
+    let app = app.into_service();
+
+    let key = [0x71u8; 32];
+    let dest_key = [0x72u8; 32];
+    let wrong_key = [0x73u8; 32];
+    let bucket = "ssec-copy-dest";
+    let plaintext: Vec<u8> = (0..2048u32).map(|i| (i % 241) as u8).collect();
+
+    tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(Method::PUT, &format!("/{bucket}"), Body::empty()),
+    )
+    .await
+    .unwrap();
+    let put = tower::ServiceExt::oneshot(
+        app.clone(),
+        sse_c_request(
+            Method::PUT,
+            &format!("/{bucket}/src.bin"),
+            Some(&key),
+            Body::from(plaintext.clone()),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+
+    let mut copy = copy_source_sse_c_request(
+        Method::PUT,
+        &format!("/{bucket}/dst.bin"),
+        &format!("/{bucket}/src.bin"),
+        Some(&key),
+    );
+    let (key_b64, md5_b64) = sse_c_triplet(&dest_key);
+    let headers = copy.headers_mut();
+    headers.insert(
+        "x-amz-server-side-encryption-customer-algorithm",
+        "AES256".parse().unwrap(),
+    );
+    headers.insert(
+        "x-amz-server-side-encryption-customer-key",
+        key_b64.parse().unwrap(),
+    );
+    headers.insert(
+        "x-amz-server-side-encryption-customer-key-MD5",
+        md5_b64.parse().unwrap(),
+    );
+    let resp = tower::ServiceExt::oneshot(app.clone(), copy).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    for method in [Method::HEAD, Method::GET] {
+        let resp = tower::ServiceExt::oneshot(
+            app.clone(),
+            sse_c_request(
+                method.clone(),
+                &format!("/{bucket}/dst.bin"),
+                Some(&wrong_key),
+                Body::empty(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method}");
+    }
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        sse_c_request(
+            Method::GET,
+            &format!("/{bucket}/dst.bin"),
+            Some(&dest_key),
+            Body::empty(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_bytes(resp).await, plaintext);
+}

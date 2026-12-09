@@ -401,6 +401,7 @@ pub(super) async fn copy_object_handler(
     strip_storage_managed_keys(&mut dst_metadata);
     dst_metadata.remove(myfsio_storage::segments::META_KEY_SEGMENTS);
     dst_metadata.remove("__part_sizes__");
+    dst_metadata.remove(SSE_C_KEY_MD5_META);
     dst_metadata.extend(requested_object_lock_metadata);
     object_lock::apply_default_retention(state, dst_bucket, &mut dst_metadata).await;
 
@@ -442,6 +443,9 @@ pub(super) async fn copy_object_handler(
         let mut merged = dst_metadata;
         for (k, v) in enc_meta.to_metadata_map() {
             merged.insert(k, v);
+        }
+        if let Some(ref ck) = enc_ctx.customer_key {
+            merged.insert(SSE_C_KEY_MD5_META.to_string(), sse_c_key_md5(ck));
         }
         (enc_tmp, merged, plaintext_md5)
     } else {
