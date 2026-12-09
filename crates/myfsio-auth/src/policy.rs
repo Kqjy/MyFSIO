@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use crate::s3_action::{wildcard_match, wildcard_match_case_sensitive};
+use crate::s3_action::wildcard_match_case_sensitive;
 
 pub const PRINCIPAL_ACCOUNT_ID: &str = "myfsio";
 
@@ -287,11 +287,61 @@ impl BaseOp {
             },
             Self::IpAddress | Self::NotIpAddress => ip_in_cidr(request, policy),
             Self::ArnEquals | Self::ArnNotEquals | Self::ArnLike | Self::ArnNotLike => {
-                wildcard_match(request, policy)
+                arn_match(request, policy)
             }
             Self::Null => false,
         }
     }
+}
+
+fn split_arn(value: &str) -> Option<[&str; 6]> {
+    let mut parts = value.splitn(6, ':');
+    Some([
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+    ])
+}
+
+fn arn_match(request: &str, policy: &str) -> bool {
+    let (Some(req_parts), Some(pol_parts)) = (split_arn(request), split_arn(policy)) else {
+        return false;
+    };
+    req_parts
+        .iter()
+        .zip(pol_parts.iter())
+        .all(|(req, pol)| wildcard_match_case_sensitive(req, pol))
+}
+
+fn is_zero_prefix_cidr(value: &str) -> bool {
+    let Some((network, prefix)) = value.trim().split_once('/') else {
+        return false;
+    };
+    network.trim().parse::<IpAddr>().is_ok()
+        && prefix.trim().parse::<u32>().is_ok_and(|bits| bits == 0)
+}
+
+fn is_unrestricted_condition_value(base: BaseOp, value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '*') {
+        return true;
+    }
+    if is_zero_prefix_cidr(trimmed) {
+        return true;
+    }
+    if matches!(base, BaseOp::ArnEquals | BaseOp::ArnLike) {
+        if let Some(parts) = split_arn(trimmed) {
+            let account_unrestricted = parts[4].is_empty() || parts[4].chars().all(|c| c == '*');
+            let resource_unrestricted = !parts[5].is_empty() && parts[5].chars().all(|c| c == '*');
+            if account_unrestricted && resource_unrestricted {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -593,14 +643,16 @@ pub fn evaluate_condition_checked(condition: &Value, ctx: &RequestContext) -> Re
                 }
                 continue;
             }
-            let policy_values: Vec<String> = match policy_values
+            let resolved_policy_values: Vec<String> = policy_values
                 .iter()
-                .map(|value| substitute_variables(value, ctx))
-                .collect::<Option<Vec<String>>>()
+                .filter_map(|value| substitute_variables(value, ctx))
+                .collect();
+            if resolved_policy_values.is_empty()
+                || (base.negated() && resolved_policy_values.len() != policy_values.len())
             {
-                Some(values) => values,
-                None => return Ok(false),
-            };
+                return Ok(false);
+            }
+            let policy_values = resolved_policy_values;
             let matched = match request_values {
                 None => {
                     if if_exists {
@@ -678,10 +730,10 @@ pub fn condition_restricts_principal(condition: &Value) -> bool {
         return false;
     };
     operators.iter().any(|(operator, keys)| {
-        let Some((_, _, base)) = parse_operator(operator) else {
+        let Some((mode, if_exists, base)) = parse_operator(operator) else {
             return false;
         };
-        if base.negated() || base == BaseOp::Null {
+        if if_exists || mode == SetMode::ForAllValues || base.negated() || base == BaseOp::Null {
             return false;
         }
         match keys {
@@ -690,13 +742,9 @@ pub fn condition_restricts_principal(condition: &Value) -> bool {
                 RESTRICTING_KEYS.contains(&lower.as_str())
                     && value_strings(values).is_some_and(|values| {
                         !values.is_empty()
-                            && values.iter().all(|value| {
-                                let trimmed = value.trim();
-                                !trimmed.is_empty()
-                                    && trimmed != "*"
-                                    && trimmed != "0.0.0.0/0"
-                                    && trimmed != "::/0"
-                            })
+                            && values
+                                .iter()
+                                .all(|value| !is_unrestricted_condition_value(base, value))
                     })
             }),
             _ => false,
@@ -1073,6 +1121,108 @@ mod tests {
         assert!(!condition_references_key_prefix(
             &json!({"StringEquals": {"s3:prefix": "x"}}),
             "s3:existingobjecttag/"
+        ));
+    }
+
+    #[test]
+    fn condition_restricts_principal_rejects_if_exists_for_all_and_zero_cidrs() {
+        assert!(!condition_restricts_principal(
+            &json!({"IpAddressIfExists": {"aws:SourceIp": "10.0.0.0/8"}})
+        ));
+        assert!(!condition_restricts_principal(
+            &json!({"StringEqualsIfExists": {"aws:PrincipalAccount": "myfsio"}})
+        ));
+        assert!(!condition_restricts_principal(
+            &json!({"ForAllValues:StringEquals": {"aws:username": ["alice"]}})
+        ));
+        assert!(condition_restricts_principal(
+            &json!({"ForAnyValue:StringEquals": {"aws:username": ["alice"]}})
+        ));
+        assert!(!condition_restricts_principal(
+            &json!({"IpAddress": {"aws:SourceIp": "10.0.0.0/0"}})
+        ));
+        assert!(!condition_restricts_principal(
+            &json!({"IpAddress": {"aws:SourceIp": "192.168.1.1/0"}})
+        ));
+        assert!(!condition_restricts_principal(
+            &json!({"IpAddress": {"aws:SourceIp": "0:0:0:0:0:0:0:0/0"}})
+        ));
+        assert!(!condition_restricts_principal(
+            &json!({"IpAddress": {"aws:SourceIp": "2001:db8::1/0"}})
+        ));
+        assert!(!condition_restricts_principal(
+            &json!({"IpAddress": {"aws:SourceIp": "::ffff:10.0.0.1/0"}})
+        ));
+        assert!(!condition_restricts_principal(
+            &json!({"StringLike": {"aws:username": "**"}})
+        ));
+        assert!(!condition_restricts_principal(
+            &json!({"ArnLike": {"aws:PrincipalArn": "arn:aws:iam::*:*"}})
+        ));
+        assert!(condition_restricts_principal(
+            &json!({"ArnLike": {"aws:PrincipalArn": "arn:aws:iam::myfsio:user/*"}})
+        ));
+    }
+
+    #[test]
+    fn multi_value_substitution_matches_other_resolved_values() {
+        let mut anon_ctx = RequestContext::for_principal(None);
+        anon_ctx.set("s3:prefix", "public/");
+        assert!(evaluate_condition(
+            &json!({"StringEquals": {"s3:prefix": ["home/${aws:username}/", "public/"]}}),
+            &anon_ctx
+        ));
+        assert!(evaluate_condition(
+            &json!({"StringLike": {"s3:prefix": ["home/${aws:username}/*", "pub*"]}}),
+            &anon_ctx
+        ));
+        assert!(!evaluate_condition(
+            &json!({"StringEquals": {"s3:prefix": ["home/${aws:username}/", "private/"]}}),
+            &anon_ctx
+        ));
+        assert!(!evaluate_condition(
+            &json!({"StringNotEquals": {"s3:prefix": ["home/${aws:username}/", "private/"]}}),
+            &anon_ctx
+        ));
+    }
+
+    #[test]
+    fn arn_operators_scope_matching_by_six_segments() {
+        let ctx = ctx_with(&[(
+            "aws:SourceArn",
+            "arn:aws:iam:us-east-1:attacker:role/foo:myfsio:user/alice",
+        )]);
+        assert!(!evaluate_condition(
+            &json!({"ArnLike": {"aws:SourceArn": "arn:aws:iam:*:myfsio:user/*"}}),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &json!({"ArnEquals": {"aws:SourceArn": "arn:aws:iam:*:myfsio:user/*"}}),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &json!({"ArnNotLike": {"aws:SourceArn": "arn:aws:iam:*:myfsio:user/*"}}),
+            &ctx
+        ));
+
+        let valid = ctx_with(&[("aws:SourceArn", "arn:aws:s3:::my-bucket/dir/a:b.txt")]);
+        assert!(evaluate_condition(
+            &json!({"ArnLike": {"aws:SourceArn": "arn:aws:s3:::my-bucket/*"}}),
+            &valid
+        ));
+        assert!(evaluate_condition(
+            &json!({"ArnEquals": {"aws:SourceArn": "arn:aws:s3:::my-bucket/dir/a:b.txt"}}),
+            &valid
+        ));
+        assert!(!evaluate_condition(
+            &json!({"ArnEquals": {"aws:SourceArn": "arn:aws:s3:::my-bucket/dir/A:b.txt"}}),
+            &valid
+        ));
+
+        let malformed = ctx_with(&[("aws:SourceArn", "arn:aws:s3")]);
+        assert!(!evaluate_condition(
+            &json!({"ArnLike": {"aws:SourceArn": "*"}}),
+            &malformed
         ));
     }
 }
