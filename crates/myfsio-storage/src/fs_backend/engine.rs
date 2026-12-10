@@ -577,6 +577,9 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             }
             let content = std::fs::read_to_string(&manifest_path).map_err(StorageError::Io)?;
             let record: Value = serde_json::from_str(&content).map_err(StorageError::Json)?;
+            if !Self::version_record_matches_key(&record, key) {
+                return Ok(None);
+            }
             Ok(Some(Self::version_metadata_from_record(&record)))
         })
     }
@@ -804,6 +807,16 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             } else {
                 None
             };
+            if version_record
+                .as_ref()
+                .is_some_and(|record| !Self::version_record_matches_key(record, key))
+            {
+                return Err(StorageError::VersionNotFound {
+                    bucket: bucket.to_string(),
+                    key: key.to_string(),
+                    version_id: version_id.to_string(),
+                });
+            }
             let is_delete_marker = version_record
                 .as_ref()
                 .and_then(|record| record.get("is_delete_marker").and_then(Value::as_bool))
@@ -1161,6 +1174,13 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             }
             let content = std::fs::read_to_string(&manifest_path).map_err(StorageError::Io)?;
             let mut record: Value = serde_json::from_str(&content).map_err(StorageError::Json)?;
+            if !Self::version_record_matches_key(&record, key) {
+                return Err(StorageError::VersionNotFound {
+                    bucket: bucket.to_string(),
+                    key: key.to_string(),
+                    version_id: version_id.to_string(),
+                });
+            }
             let meta_map: serde_json::Map<String, Value> = metadata
                 .iter()
                 .map(|(k, v)| (k.clone(), Value::String(v.clone())))

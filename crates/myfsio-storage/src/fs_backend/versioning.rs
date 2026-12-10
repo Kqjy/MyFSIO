@@ -25,19 +25,79 @@ impl FsStorageBackend {
         }
     }
 
+    fn delete_marker_owner(&self, bucket_name: &str, key: &str, record: &Value) -> Option<String> {
+        if let Some(owner) = record.get("key").and_then(Value::as_str) {
+            return Some(owner.to_string());
+        }
+        let version_id = record.get("version_id").and_then(Value::as_str)?;
+        let (manifest_path, _) = self.version_record_paths(bucket_name, key, version_id);
+        let content = std::fs::read_to_string(manifest_path).ok()?;
+        let manifest = serde_json::from_str::<Value>(&content).ok()?;
+        manifest
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
+    fn slot_key_counterpart(key: &str) -> Option<String> {
+        if let Some(stripped) = key.strip_suffix('/') {
+            if stripped.is_empty() || stripped.ends_with('/') {
+                None
+            } else {
+                Some(stripped.to_string())
+            }
+        } else {
+            Some(format!("{}/", key))
+        }
+    }
+
+    fn path_blocked_by_file(path: &Path, root: &Path) -> bool {
+        path.ancestors()
+            .skip(1)
+            .take_while(|ancestor| ancestor.starts_with(root) && *ancestor != root)
+            .any(|ancestor| {
+                std::fs::symlink_metadata(ancestor).is_ok_and(|metadata| !metadata.is_dir())
+            })
+    }
+
     fn version_slot_collision(&self, bucket_name: &str, key: &str) -> Option<String> {
+        let versions_root = self.bucket_versions_root(bucket_name);
+        let version_dir = self.version_dir(bucket_name, key);
+        let markers_root = self.delete_markers_root(bucket_name);
         let marker_path = self.delete_marker_path(bucket_name, key);
+        if Self::path_blocked_by_file(&version_dir.join("x"), &versions_root)
+            || std::fs::symlink_metadata(&version_dir).is_ok_and(|metadata| !metadata.is_dir())
+        {
+            return Some(format!(
+                "an archived version file at {}",
+                version_dir.display()
+            ));
+        }
+        if marker_path.is_dir() || Self::path_blocked_by_file(&marker_path, &markers_root) {
+            return Some(format!("a delete marker path at {}", marker_path.display()));
+        }
+        let (null_manifest, null_data) = self.version_record_paths(bucket_name, key, "null");
+        if null_manifest.is_dir() || null_data.is_dir() {
+            return Some(format!(
+                "a version directory at {}",
+                null_manifest.display()
+            ));
+        }
+        if let Some(counterpart) = Self::slot_key_counterpart(key) {
+            if self.object_live_path(bucket_name, &counterpart).is_file() {
+                return Some(counterpart);
+            }
+        }
         if let Ok(content) = std::fs::read_to_string(&marker_path) {
             if let Ok(record) = serde_json::from_str::<Value>(&content) {
-                if !Self::version_record_matches_key(&record, key) {
-                    return record
-                        .get("key")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
+                if let Some(owner) = self.delete_marker_owner(bucket_name, key, &record) {
+                    if owner != key {
+                        return Some(owner);
+                    }
                 }
             }
         }
-        let entries = std::fs::read_dir(self.version_dir(bucket_name, key)).ok()?;
+        let entries = std::fs::read_dir(&version_dir).ok()?;
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -67,10 +127,7 @@ impl FsStorageBackend {
         match self.version_slot_collision(bucket_name, key) {
             Some(other) => Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                format!(
-                    "version history of key {:?} shares storage with existing key {:?}",
-                    key, other
-                ),
+                format!("version history of key {:?} collides with {:?}", key, other),
             )),
             None => Ok(()),
         }
@@ -96,7 +153,10 @@ impl FsStorageBackend {
         }
         let content = std::fs::read_to_string(&path).ok()?;
         let record: Value = serde_json::from_str(&content).ok()?;
-        if !Self::version_record_matches_key(&record, key) {
+        if self
+            .delete_marker_owner(bucket_name, key, &record)
+            .is_some_and(|owner| owner != key)
+        {
             return None;
         }
         let version_id = record
@@ -405,6 +465,19 @@ impl FsStorageBackend {
         )
     }
 
+    pub(super) fn archived_version_belongs_to_key(
+        &self,
+        bucket_name: &str,
+        key: &str,
+        version_id: &str,
+    ) -> bool {
+        let (manifest_path, _) = self.version_record_paths(bucket_name, key, version_id);
+        std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+            .is_none_or(|record| Self::version_record_matches_key(&record, key))
+    }
+
     pub(super) fn purge_archived_null_version_sync(
         &self,
         bucket_name: &str,
@@ -415,6 +488,12 @@ impl FsStorageBackend {
         let record = std::fs::read_to_string(&manifest_path)
             .ok()
             .and_then(|content| serde_json::from_str::<Value>(&content).ok());
+        if record
+            .as_ref()
+            .is_some_and(|record| !Self::version_record_matches_key(record, key))
+        {
+            return Ok(None);
+        }
         let logical_size = record
             .as_ref()
             .and_then(|record| record.get("size").and_then(Value::as_u64))

@@ -526,6 +526,13 @@ impl FsStorageBackend {
                 key
             )));
         }
+        if self
+            .read_bucket_config_sync(bucket_name)
+            .versioning_status()
+            .is_active()
+        {
+            self.ensure_versioned_key_available(bucket_name, key)?;
+        }
         let destination = self.object_live_path(bucket_name, key);
         let _publish_guard = destination
             .parent()
@@ -640,7 +647,9 @@ impl FsStorageBackend {
             let (removed_null_bytes, removed_null_objects) =
                 if matches!(versioning_status, VersioningStatus::Suspended) {
                     let (_, null_data_path) = self.version_record_paths(bucket_name, key, "null");
-                    if null_data_path.is_file() {
+                    if null_data_path.is_file()
+                        && self.archived_version_belongs_to_key(bucket_name, key, "null")
+                    {
                         (
                             std::fs::metadata(null_data_path)
                                 .map(|metadata| metadata.len())
@@ -683,10 +692,6 @@ impl FsStorageBackend {
 
         let lock_dir = self.system_bucket_root(bucket_name).join("locks");
         std::fs::create_dir_all(&lock_dir).map_err(StorageError::Io)?;
-
-        if versioning_status.is_active() {
-            self.ensure_versioned_key_available(bucket_name, key)?;
-        }
 
         let mut release_old_segments: Option<String> = None;
         let mut version_mutations = Vec::new();

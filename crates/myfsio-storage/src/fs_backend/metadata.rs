@@ -940,6 +940,13 @@ impl FsStorageBackend {
         }
         let content = std::fs::read_to_string(&manifest_path).map_err(StorageError::Io)?;
         let mut record: Value = serde_json::from_str(&content).map_err(StorageError::Json)?;
+        if !Self::version_record_matches_key(&record, key) {
+            return Err(StorageError::VersionNotFound {
+                bucket: bucket_name.to_string(),
+                key: key.to_string(),
+                version_id: version_id.to_string(),
+            });
+        }
         let mut metadata = Self::version_metadata_from_record(&record);
         mutate(&mut metadata)?;
         let meta_map: serde_json::Map<String, Value> = metadata

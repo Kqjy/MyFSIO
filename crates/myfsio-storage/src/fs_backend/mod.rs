@@ -836,7 +836,7 @@ impl FsStorageBackend {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         bucket.hash(&mut h);
-        key.hash(&mut h);
+        fs_encode_key(key).trim_end_matches('/').hash(&mut h);
         let idx = (h.finish() as usize) % self.object_lock_stripes.len();
         &self.object_lock_stripes[idx]
     }
