@@ -1217,10 +1217,41 @@ fn is_pdf_preview(content_type: Option<&str>, key: &str) -> bool {
 }
 
 async fn has_pdf_magic(state: &AppState, bucket: &str, key: &str) -> Result<bool, StorageError> {
-    let (_, mut stream) = state
+    let all_meta = state.storage.get_object_metadata(bucket, key).await?;
+    if let Some(enc_meta) = EncryptionMetadata::from_metadata(&all_meta) {
+        let Some(enc_svc) = state.encryption.as_ref() else {
+            return Ok(false);
+        };
+        let (obj_path, materialized) =
+            if all_meta.contains_key(myfsio_storage::segments::META_KEY_SEGMENTS) {
+                let path = state.storage.materialize_object_to_tmp(bucket, key).await?;
+                (path.clone(), Some(path))
+            } else {
+                (state.storage.get_object_path(bucket, key).await?, None)
+            };
+        let result = match enc_svc
+            .decrypt_object_stream(&obj_path, &enc_meta, None, None, false)
+            .await
+        {
+            Ok(stream) => read_pdf_magic(stream).await,
+            Err(e) => Err(StorageError::Io(std::io::Error::other(e.to_string()))),
+        };
+        if let Some(path) = materialized {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        return result;
+    }
+    let (_, stream) = state
         .storage
         .get_object_range(bucket, key, 0, Some(5))
         .await?;
+    read_pdf_magic(stream).await
+}
+
+async fn read_pdf_magic<R>(mut stream: R) -> Result<bool, StorageError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let mut magic = [0u8; 5];
     let mut read = 0;
     while read < magic.len() {
@@ -2628,7 +2659,7 @@ pub async fn upload_object(
     }
 
     let (temp_file, total_size) = match spooled {
-        Some((t, n)) if n > 0 => (t, n),
+        Some((t, n)) => (t, n),
         _ => return json_error(StatusCode::BAD_REQUEST, "Choose a file to upload"),
     };
 
@@ -2760,11 +2791,33 @@ pub async fn initiate_multipart_upload(
         return resp;
     }
 
-    let metadata = payload.metadata.map(|map| {
+    let mut metadata = payload.metadata.map(|map| {
         map.into_iter()
             .filter(|(key, _)| !myfsio_storage::validation::is_reserved_user_metadata_key(key))
             .collect::<HashMap<String, String>>()
     });
+
+    let enc_ctx =
+        match handlers::resolve_encryption_context(&state, &bucket_name, &HeaderMap::new()).await {
+            Ok(ctx) => ctx,
+            Err(response) => return s3_xml_error_to_json(response).await,
+        };
+    if let Err(response) = handlers::validate_kms_key_usable(&state, enc_ctx.as_ref()).await {
+        return s3_xml_error_to_json(response).await;
+    }
+    if let Some(ctx) = enc_ctx {
+        let map = metadata.get_or_insert_with(HashMap::new);
+        map.insert(
+            myfsio_common::constants::MULTIPART_PENDING_SSE_ALG.to_string(),
+            ctx.algorithm.as_str().to_string(),
+        );
+        if let Some(kid) = ctx.kms_key_id {
+            map.insert(
+                myfsio_common::constants::MULTIPART_PENDING_SSE_KMS_KEY.to_string(),
+                kid,
+            );
+        }
+    }
 
     match state
         .storage
@@ -2921,6 +2974,43 @@ pub async fn complete_multipart_upload(
             .await
     {
         return response;
+    }
+
+    let pending_manifest = match state
+        .storage
+        .get_multipart_metadata(&bucket_name, &upload_id)
+        .await
+    {
+        Ok(metadata) => metadata,
+        Err(err) => return storage_json_error(err),
+    };
+    let pending_sse = super::multipart::pending_multipart_sse_context(&pending_manifest);
+    if let Some(enc_ctx) = pending_sse.as_ref() {
+        let _disk_permit = match super::multipart::acquire_disk_write_permit(&state).await {
+            Ok(permit) => permit,
+            Err(response) => return s3_xml_error_to_json(response).await,
+        };
+        let completion = super::multipart::complete_pending_sse_multipart(
+            &state,
+            &bucket_name,
+            &upload_id,
+            &parts,
+            enc_ctx,
+            myfsio_storage::traits::PutCommitOptions::default(),
+        )
+        .await;
+        return match completion {
+            Ok((meta, size)) => {
+                super::trigger_replication(&state, &bucket_name, &meta.key, "write", None);
+                json_ok(json!({
+                    "key": meta.key,
+                    "size": size,
+                    "etag": meta.etag.unwrap_or_default(),
+                    "last_modified": meta.last_modified.to_rfc3339(),
+                }))
+            }
+            Err(response) => s3_xml_error_to_json(response).await,
+        };
     }
 
     match state
@@ -3614,22 +3704,44 @@ async fn copy_object_json(
         return response;
     }
 
-    match state
-        .storage
-        .copy_object(bucket, key, dest_bucket, dest_key)
-        .await
-    {
-        Ok(_) => {
-            super::trigger_replication(state, dest_bucket, dest_key, "write", None);
-            Json(json!({
-                "status": "ok",
-                "message": format!("Copied to {}/{}", dest_bucket, dest_key),
-                "dest_bucket": dest_bucket,
-                "dest_key": dest_key,
-            }))
-            .into_response()
-        }
-        Err(err) => storage_json_error(err),
+    match ui_copy_with_destination_defaults(state, bucket, key, dest_bucket, dest_key).await {
+        Ok(()) => Json(json!({
+            "status": "ok",
+            "message": format!("Copied to {}/{}", dest_bucket, dest_key),
+            "dest_bucket": dest_bucket,
+            "dest_key": dest_key,
+        }))
+        .into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn ui_copy_with_destination_defaults(
+    state: &AppState,
+    bucket: &str,
+    key: &str,
+    dest_bucket: &str,
+    dest_key: &str,
+) -> Result<(), Response> {
+    let copy_source = format!(
+        "/{}/{}",
+        encode_path_segment(bucket),
+        encode_path_segment(key)
+    );
+    let response = super::copy_object_handler(
+        state,
+        &copy_source,
+        dest_bucket,
+        dest_key,
+        None,
+        None,
+        &HeaderMap::new(),
+    )
+    .await;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(s3_xml_error_to_json(response).await)
     }
 }
 
@@ -3706,10 +3818,9 @@ async fn move_object_json(
         return response;
     }
 
-    match state.storage.copy_object(bucket, key, dest_bucket, dest_key).await {
-        Ok(_) => match state.storage.delete_object(bucket, key).await {
+    match ui_copy_with_destination_defaults(state, bucket, key, dest_bucket, dest_key).await {
+        Ok(()) => match state.storage.delete_object(bucket, key).await {
             Ok(_) => {
-                super::trigger_replication(state, dest_bucket, dest_key, "write", None);
                 super::trigger_replication(state, bucket, key, "delete", None);
                 Json(json!({
                     "status": "ok",
@@ -3727,7 +3838,7 @@ async fn move_object_json(
             }))
             .into_response(),
         },
-        Err(err) => storage_json_error(err),
+        Err(response) => response,
     }
 }
 
@@ -4482,7 +4593,12 @@ pub async fn archived_post_dispatch(
     Extension(session): Extension<SessionHandle>,
     Path((bucket_name, rest)): Path<(String, String)>,
 ) -> Response {
-    if let Some((key, version_id)) = rest.rsplit_once("/restore/") {
+    let restore_target = if rest.ends_with("/purge") {
+        None
+    } else {
+        rest.rsplit_once("/restore/")
+    };
+    if let Some((key, version_id)) = restore_target {
         if let Err(resp) = ensure_ui_authorized(
             &state,
             &session,

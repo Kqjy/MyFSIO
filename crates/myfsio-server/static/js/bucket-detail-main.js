@@ -2152,7 +2152,7 @@
             'Accept': 'application/json',
             'X-Requested-With': 'XMLHttpRequest'
           },
-          body: formData
+          body: new URLSearchParams(formData)
         });
         const contentType = response.headers.get('content-type') || '';
         if (!contentType.includes('application/json')) {

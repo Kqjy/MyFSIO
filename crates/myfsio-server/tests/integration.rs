@@ -21790,3 +21790,215 @@ async fn test_ui_login_rate_limit_is_per_client_ip() {
     let other = app.clone().oneshot(login_from("10.0.0.2")).await.unwrap();
     assert_eq!(other.status(), StatusCode::OK);
 }
+
+async fn test_ui_state_encrypted() -> (myfsio_server::state::AppState, tempfile::TempDir) {
+    let (plain_state, tmp) = test_ui_state_with(|config| {
+        config.encryption_enabled = true;
+        config.kms_enabled = true;
+    });
+    let config = plain_state.config.clone();
+    drop(plain_state);
+    let state = myfsio_server::state::AppState::new_with_encryption(config)
+        .await
+        .expect("encryption initialization should succeed");
+    (state, tmp)
+}
+
+async fn create_bucket_with_default_sse(s3_app: &axum::Router, bucket: &str) {
+    let resp = s3_app
+        .clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            &format!("/{}", bucket),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "got {}", resp.status());
+    let enc = r#"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>"#;
+    let resp = s3_app
+        .clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            &format!("/{}?encryption", bucket),
+            Body::from(enc),
+        ))
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "got {}", resp.status());
+}
+
+async fn assert_object_sse_aes256(s3_app: &axum::Router, path: &str, expected: &[u8]) {
+    let head = s3_app
+        .clone()
+        .oneshot(signed_request(Method::HEAD, path, Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        head.headers()
+            .get("x-amz-server-side-encryption")
+            .map(|v| v.to_str().unwrap().to_string()),
+        Some("AES256".to_string())
+    );
+    let get = s3_app
+        .clone()
+        .oneshot(signed_request(Method::GET, path, Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(get.status(), StatusCode::OK);
+    let bytes = get.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes.as_ref(), expected);
+}
+
+#[tokio::test]
+async fn test_ui_multipart_upload_applies_bucket_default_encryption() {
+    let (state, _tmp) = test_ui_state_encrypted().await;
+    let s3_app = myfsio_server::create_router(state.clone());
+    create_bucket_with_default_sse(&s3_app, "ui-mp-enc").await;
+
+    let (session_id, csrf) = authenticated_ui_session(&state);
+    let upload_id = ui_initiate_upload(&state, "ui-mp-enc", &session_id, &csrf, "big.bin").await;
+
+    let part_body = vec![5u8; 64 * 1024];
+    let resp = myfsio_server::create_ui_router(state.clone())
+        .oneshot(ui_body_request(
+            Method::PUT,
+            &format!(
+                "/ui/buckets/ui-mp-enc/multipart/{}/part?partNumber=1",
+                upload_id
+            ),
+            &session_id,
+            &csrf,
+            "application/octet-stream",
+            Body::from(part_body.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let etag = serde_json::from_str::<Value>(&body_string(resp).await).unwrap()["etag"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = myfsio_server::create_ui_router(state.clone())
+        .oneshot(ui_body_request(
+            Method::POST,
+            &format!("/ui/buckets/ui-mp-enc/multipart/{}/complete", upload_id),
+            &session_id,
+            &csrf,
+            "application/json",
+            Body::from(format!(
+                r#"{{"parts":[{{"part_number":1,"etag":"{}"}}]}}"#,
+                etag
+            )),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = serde_json::from_str::<Value>(&body_string(resp).await).unwrap();
+    assert_eq!(body["size"], part_body.len() as u64);
+
+    assert_object_sse_aes256(&s3_app, "/ui-mp-enc/big.bin", &part_body).await;
+}
+
+#[tokio::test]
+async fn test_ui_copy_applies_destination_default_encryption() {
+    let (state, _tmp) = test_ui_state_encrypted().await;
+    let s3_app = myfsio_server::create_router(state.clone());
+    s3_app
+        .clone()
+        .oneshot(signed_request(Method::PUT, "/ui-cp-src", Body::empty()))
+        .await
+        .unwrap();
+    s3_app
+        .clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/ui-cp-src/dir/a%20b.txt",
+            Body::from("copy me"),
+        ))
+        .await
+        .unwrap();
+    create_bucket_with_default_sse(&s3_app, "ui-cp-dst").await;
+
+    let (session_id, csrf) = authenticated_ui_session(&state);
+    let resp = myfsio_server::create_ui_router(state.clone())
+        .oneshot(
+            ui_post_json(
+                "/ui/buckets/ui-cp-src/objects/dir/a%20b.txt/copy",
+                &session_id,
+                &csrf,
+                r#"{"dest_bucket":"ui-cp-dst","dest_key":"copied.txt"}"#,
+            )
+            .await,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    assert_object_sse_aes256(&s3_app, "/ui-cp-dst/copied.txt", b"copy me").await;
+}
+
+#[tokio::test]
+async fn test_ui_preview_accepts_encrypted_pdf() {
+    let (state, _tmp) = test_ui_state_encrypted().await;
+    let s3_app = myfsio_server::create_router(state.clone());
+    create_bucket_with_default_sse(&s3_app, "ui-pdf-enc").await;
+    let resp = s3_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/ui-pdf-enc/doc.pdf")
+                .header("x-access-key", TEST_ACCESS_KEY)
+                .header("x-secret-key", TEST_SECRET_KEY)
+                .header("content-type", "application/pdf")
+                .body(Body::from("%PDF-1.4\n%%EOF\n"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "got {}", resp.status());
+
+    let (session_id, _csrf) = authenticated_ui_session(&state);
+    let resp = myfsio_server::create_ui_router(state.clone())
+        .oneshot(ui_request(
+            Method::GET,
+            "/ui/buckets/ui-pdf-enc/objects/doc.pdf/preview",
+            &session_id,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_ui_upload_accepts_empty_file() {
+    let (state, _tmp) = test_ui_state();
+    state.storage.create_bucket("ui-empty").await.unwrap();
+    let (session_id, csrf) = authenticated_ui_session(&state);
+    let boundary = "----UiEmptyBoundary";
+    let fields = vec![("object_key".to_string(), "empty.txt".to_string())];
+    let body = multipart_form_body(boundary, &fields, Some(("object", &[])));
+
+    let resp = myfsio_server::create_ui_router(state.clone())
+        .oneshot(ui_body_request(
+            Method::POST,
+            "/ui/buckets/ui-empty/upload",
+            &session_id,
+            &csrf,
+            &format!("multipart/form-data; boundary={}", boundary),
+            Body::from(body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let meta = state
+        .storage
+        .head_object("ui-empty", "empty.txt")
+        .await
+        .unwrap();
+    assert_eq!(meta.size, 0);
+}

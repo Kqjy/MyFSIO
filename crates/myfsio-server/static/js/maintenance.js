@@ -213,7 +213,7 @@
     if (data.empty_dirs_removed) lines.push('Empty directories: ' + data.empty_dirs_removed);
     if (totalItems === 0) lines.push('Nothing to clean up.');
     if (totalFreed > 0) lines.push('Total freed: ' + formatBytes(totalFreed));
-    if (data.errors && data.errors.length > 0) lines.push('Errors: ' + data.errors.join(', '));
+    if (data.errors && data.errors.length > 0) lines.push('Errors: ' + data.errors.map(function (e) { return window.UICore.escapeHtml(String(e)); }).join(', '));
 
     body.innerHTML = lines.join('<br>');
   }
@@ -349,7 +349,7 @@
       if (data.issues_healed) lines.push('Issues healed: ' + data.issues_healed);
       if (data.issues_would_heal) lines.push('Issues that would be healed: ' + data.issues_would_heal);
     }
-    if (data.errors && data.errors.length > 0) lines.push('Errors: ' + data.errors.join(', '));
+    if (data.errors && data.errors.length > 0) lines.push('Errors: ' + data.errors.map(function (e) { return window.UICore.escapeHtml(String(e)); }).join(', '));
 
     body.innerHTML = lines.join('<br>');
   }
