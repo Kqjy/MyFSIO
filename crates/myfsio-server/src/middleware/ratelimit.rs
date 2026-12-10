@@ -128,6 +128,22 @@ const SWEEP_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const SWEEP_ENTRY_THRESHOLD: usize = 1024;
 const LIMITER_SHARDS: usize = 32;
 const SHARD_SWEEP_ENTRY_THRESHOLD: usize = SWEEP_ENTRY_THRESHOLD.div_ceil(LIMITER_SHARDS);
+const MAX_TRACKED_CLIENTS: usize = 65_536;
+const SHARD_MAX_ENTRIES: usize = MAX_TRACKED_CLIENTS / LIMITER_SHARDS;
+const IPV6_CLIENT_PREFIX_BITS: u32 = 64;
+
+fn client_bucket_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            let mask = u128::MAX << (128 - IPV6_CLIENT_PREFIX_BITS);
+            IpAddr::V6((u128::from(v6) & mask).into())
+        }
+    }
+}
 
 impl TokenBucketLimiter {
     fn new(setting: RateLimitSetting) -> Self {
@@ -152,11 +168,18 @@ impl TokenBucketLimiter {
     }
 
     fn check(&self, key: LimiterKey) -> Result<(), u64> {
+        let key = LimiterKey {
+            scope: key.scope,
+            ip: key.ip.map(client_bucket_ip),
+        };
         let now = Instant::now();
         let mut state = self.shards[Self::shard_index(&key)].lock();
+        let at_capacity =
+            state.entries.len() >= SHARD_MAX_ENTRIES && !state.entries.contains_key(&key);
 
-        if state.entries.len() >= SHARD_SWEEP_ENTRY_THRESHOLD
-            && now.duration_since(state.last_sweep) >= SWEEP_MIN_INTERVAL
+        if at_capacity
+            || (state.entries.len() >= SHARD_SWEEP_ENTRY_THRESHOLD
+                && now.duration_since(state.last_sweep) >= SWEEP_MIN_INTERVAL)
         {
             let capacity = self.capacity;
             let refill = self.refill_per_sec;
@@ -166,6 +189,17 @@ impl TokenBucketLimiter {
                 projected < capacity
             });
             state.last_sweep = now;
+        }
+
+        if state.entries.len() >= SHARD_MAX_ENTRIES && !state.entries.contains_key(&key) {
+            let stalest = state
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_refill)
+                .map(|(k, _)| *k);
+            if let Some(stalest) = stalest {
+                state.entries.remove(&stalest);
+            }
         }
 
         let entry = state.entries.entry(key).or_insert(BucketEntry {
@@ -333,6 +367,40 @@ mod tests {
 
     fn parsed_ip(raw: &str) -> Option<IpAddr> {
         Some(raw.parse().unwrap())
+    }
+
+    #[test]
+    fn ipv6_clients_share_a_bucket_per_64_prefix() {
+        let limiter = TokenBucketLimiter::new(RateLimitSetting {
+            max_requests: 1,
+            window_seconds: 3600,
+        });
+        let key = |raw: &str| LimiterKey {
+            scope: LimitScope::Default,
+            ip: Some(raw.parse().unwrap()),
+        };
+        assert!(limiter.check(key("2001:db8:1:2::1")).is_ok());
+        assert!(limiter.check(key("2001:db8:1:2:ffff::9")).is_err());
+        assert!(limiter.check(key("2001:db8:1:3::1")).is_ok());
+        assert!(limiter.check(key("::ffff:10.0.0.1")).is_ok());
+        assert!(limiter.check(key("10.0.0.1")).is_err());
+    }
+
+    #[test]
+    fn tracked_entries_stay_bounded() {
+        let limiter = TokenBucketLimiter::new(RateLimitSetting {
+            max_requests: 1,
+            window_seconds: 3600,
+        });
+        for i in 0..(MAX_TRACKED_CLIENTS as u32 + 4096) {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(i));
+            let _ = limiter.check(LimiterKey {
+                scope: LimitScope::Default,
+                ip: Some(ip),
+            });
+        }
+        let total: usize = limiter.shards.iter().map(|s| s.lock().entries.len()).sum();
+        assert!(total <= MAX_TRACKED_CLIENTS);
     }
 
     #[test]
