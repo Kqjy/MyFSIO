@@ -12,6 +12,7 @@ pub trait RecordSource {
 const CSV_MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 const JSON_MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 const JSON_MAX_DOCUMENT_BYTES: u64 = 128 * 1024 * 1024;
+const PARQUET_MAX_ROW_GROUP_BYTES: i64 = 256 * 1024 * 1024;
 
 struct BudgetReader<R> {
     inner: R,
@@ -232,9 +233,22 @@ pub struct ParquetSource {
 
 impl ParquetSource {
     pub fn new(file: std::fs::File) -> Result<ParquetSource, String> {
-        use parquet::file::reader::SerializedFileReader;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
         let reader = SerializedFileReader::new(file)
             .map_err(|e| format!("Failed reading Parquet file: {}", e))?;
+        for row_group in reader.metadata().row_groups() {
+            let column_bytes: i64 = row_group
+                .columns()
+                .iter()
+                .map(|c| c.uncompressed_size().max(0))
+                .fold(0i64, i64::saturating_add);
+            if row_group.total_byte_size().max(column_bytes) > PARQUET_MAX_ROW_GROUP_BYTES {
+                return Err(format!(
+                    "Parquet row group exceeds {} uncompressed bytes",
+                    PARQUET_MAX_ROW_GROUP_BYTES
+                ));
+            }
+        }
         let iter = parquet::record::reader::RowIter::from_file_into(Box::new(reader));
         Ok(ParquetSource { iter })
     }

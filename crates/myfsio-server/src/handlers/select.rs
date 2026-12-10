@@ -459,8 +459,7 @@ fn parse_output_format(node: &roxmltree::Node<'_, '_>) -> Result<OutputFormat, S
         };
         return Ok(OutputFormat::Csv(CsvOutputConfig {
             field_delimiter: (field_delimiter as char).to_string(),
-            record_delimiter: child_text(&csv_node, "RecordDelimiter")
-                .unwrap_or_else(|| "\n".to_string()),
+            record_delimiter: output_record_delimiter(&csv_node)?,
             quote_character: (quote_character as char).to_string(),
             quote_always,
         }));
@@ -468,8 +467,7 @@ fn parse_output_format(node: &roxmltree::Node<'_, '_>) -> Result<OutputFormat, S
 
     if let Some(json_node) = child(node, "JSON") {
         return Ok(OutputFormat::Json(JsonOutputConfig {
-            record_delimiter: child_text(&json_node, "RecordDelimiter")
-                .unwrap_or_else(|| "\n".to_string()),
+            record_delimiter: output_record_delimiter(&json_node)?,
         }));
     }
 
@@ -477,6 +475,19 @@ fn parse_output_format(node: &roxmltree::Node<'_, '_>) -> Result<OutputFormat, S
         S3ErrorCode::InvalidRequest,
         "OutputSerialization must specify CSV or JSON",
     ))
+}
+
+const MAX_OUTPUT_RECORD_DELIMITER_BYTES: usize = 2;
+
+fn output_record_delimiter(node: &roxmltree::Node<'_, '_>) -> Result<String, S3Error> {
+    let delimiter = child_text(node, "RecordDelimiter").unwrap_or_else(|| "\n".to_string());
+    if delimiter.is_empty() || delimiter.len() > MAX_OUTPUT_RECORD_DELIMITER_BYTES {
+        return Err(invalid_request(format!(
+            "Output RecordDelimiter must be 1 to {} bytes",
+            MAX_OUTPUT_RECORD_DELIMITER_BYTES
+        )));
+    }
+    Ok(delimiter)
 }
 
 fn child<'a, 'input>(
@@ -646,5 +657,29 @@ mod event_frame_tests {
         assert_frame_consistent(&encode_select_event("Records", b"hello,world\n"));
         assert_frame_consistent(&encode_select_event("Stats", b"<Stats></Stats>"));
         assert_frame_consistent(&encode_select_event("End", b""));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::output_record_delimiter;
+
+    fn delimiter_of(xml: &str) -> Result<String, ()> {
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        output_record_delimiter(&doc.root_element()).map_err(|_| ())
+    }
+
+    #[test]
+    fn output_record_delimiter_length_is_capped() {
+        assert_eq!(delimiter_of("<CSV/>").unwrap(), "\n");
+        assert_eq!(
+            delimiter_of("<CSV><RecordDelimiter>;;</RecordDelimiter></CSV>").unwrap(),
+            ";;"
+        );
+        let long = format!(
+            "<CSV><RecordDelimiter>{}</RecordDelimiter></CSV>",
+            "x".repeat(4096)
+        );
+        assert!(delimiter_of(&long).is_err());
     }
 }

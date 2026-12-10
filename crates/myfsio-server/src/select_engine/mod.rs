@@ -11,6 +11,20 @@ use value::Value;
 pub use plan::plan_query;
 
 const CHUNK_SIZE: usize = 65_536;
+pub(crate) const MAX_STRING_VALUE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PROJECTED_ROW_BYTES: usize = 32 * 1024 * 1024;
+
+fn approx_value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Str(s) => s.len(),
+        Value::List(items) => items.iter().map(approx_value_bytes).sum::<usize>() + items.len(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(k, v)| k.len() + approx_value_bytes(v))
+            .sum(),
+        _ => 8,
+    }
+}
 
 #[derive(Clone)]
 pub enum OutputFormatCfg {
@@ -100,11 +114,20 @@ fn project_record(
     agg_results: &[Value],
 ) -> Result<Vec<(String, Value)>, String> {
     let mut fields = Vec::with_capacity(plan.projection.len());
+    let mut projected_bytes = 0usize;
     for item in &plan.projection {
         match item {
             ProjItem::Wildcard => fields.extend(record.fields()),
             ProjItem::Expr { expr, name } => {
-                fields.push((name.clone(), eval(expr, record, agg_results)?));
+                let value = eval(expr, record, agg_results)?;
+                projected_bytes += name.len() + approx_value_bytes(&value);
+                if projected_bytes > MAX_PROJECTED_ROW_BYTES {
+                    return Err(format!(
+                        "Projected record exceeds {} bytes",
+                        MAX_PROJECTED_ROW_BYTES
+                    ));
+                }
+                fields.push((name.clone(), value));
             }
         }
     }
@@ -247,6 +270,26 @@ mod tests {
         };
         run_select(&mut source, &plan, &json_output(), &mut emit, &|| false)?;
         Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn concat_growth_is_capped() {
+        let field = "x".repeat(1024 * 1024);
+        let data = format!("a\n{}\n", field);
+        let sql = "SELECT ((((a||a)||(a||a))||((a||a)||(a||a)))||(((a||a)||(a||a))||((a||a)||(a||a)))) FROM s3object";
+        let err = run_csv(sql, &data, "USE", csv_output()).unwrap_err();
+        assert!(err.contains("concatenation"), "{}", err);
+        assert!(run_csv("SELECT a||a FROM s3object", &data, "USE", csv_output()).is_ok());
+    }
+
+    #[test]
+    fn wide_projection_is_capped() {
+        let field = "x".repeat(1024 * 1024);
+        let data = format!("a\n{}\n", field);
+        let columns = vec!["a"; 40].join(", ");
+        let sql = format!("SELECT {} FROM s3object", columns);
+        let err = run_csv(&sql, &data, "USE", csv_output()).unwrap_err();
+        assert!(err.contains("Projected record"), "{}", err);
     }
 
     #[test]

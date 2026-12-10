@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use super::plan::{AggFunc, AggSpec, BinOp, CastType, Expr, ScalarFunc, UnaryOp};
 use super::value::{compare, values_equal, Value};
+use super::MAX_STRING_VALUE_BYTES;
 
 #[derive(Debug, Clone)]
 pub enum Record {
@@ -251,7 +252,14 @@ fn eval_binary(
             if l.is_absent() || r.is_absent() {
                 return Ok(Value::Null);
             }
-            Ok(Value::Str(format!("{}{}", l.to_text(), r.to_text())))
+            let (l, r) = (l.to_text(), r.to_text());
+            if l.len() + r.len() > MAX_STRING_VALUE_BYTES {
+                return Err(format!(
+                    "String concatenation result exceeds {} bytes",
+                    MAX_STRING_VALUE_BYTES
+                ));
+            }
+            Ok(Value::Str(l + &r))
         }
         BinOp::Plus | BinOp::Minus | BinOp::Multiply | BinOp::Divide | BinOp::Modulo => {
             let l = eval(left, record, agg_results)?;
