@@ -56,8 +56,12 @@ pub async fn login_submit(
     let access_key = form.access_key.trim();
     let secret_key = form.secret_key.trim();
 
+    let is_peer = state
+        .iam
+        .get_principal(access_key)
+        .is_some_and(|principal| principal.is_peer());
     match state.iam.get_secret_key(access_key) {
-        Some(expected) if constant_time_eq_str(&expected, secret_key) => {
+        Some(expected) if !is_peer && constant_time_eq_str(&expected, secret_key) => {
             let display = state
                 .iam
                 .get_user(access_key)
@@ -167,7 +171,10 @@ fn session_principal(
     session: &SessionHandle,
 ) -> Option<myfsio_common::types::Principal> {
     let access_key = session.read(|s| s.user_id.clone())?;
-    state.iam.get_principal(&access_key)
+    state
+        .iam
+        .get_principal(&access_key)
+        .filter(|principal| !principal.is_peer())
 }
 
 pub fn current_principal(

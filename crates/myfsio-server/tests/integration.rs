@@ -22137,3 +22137,53 @@ async fn test_ui_preview_sse_c_pdf_is_unsupported() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
+
+#[tokio::test]
+async fn test_peer_credentials_cannot_use_the_ui() {
+    let (state, _tmp) = test_ui_state();
+    let created = state.iam.create_peer_credential("peer-site", None).unwrap();
+    let access_key = created["access_key"].as_str().unwrap().to_string();
+    let secret_key = created["secret_key"].as_str().unwrap().to_string();
+
+    let (session_id, session) = state.sessions.create();
+    let csrf = session.csrf_token.clone();
+    state.sessions.save(&session_id, session);
+    let body = format!(
+        "access_key={}&secret_key={}&csrf_token={}",
+        access_key, secret_key, csrf
+    );
+    let resp = myfsio_server::create_ui_router(state.clone())
+        .oneshot(ui_form_request(
+            Method::POST,
+            "/login",
+            &session_id,
+            &csrf,
+            &body,
+        ))
+        .await
+        .unwrap();
+    assert!(resp.status().is_redirection());
+    assert_eq!(
+        resp.headers().get("location").unwrap().to_str().unwrap(),
+        "/login"
+    );
+    assert!(state
+        .sessions
+        .get(&session_id)
+        .map(|s| s.user_id.is_none())
+        .unwrap_or(true));
+
+    let principal = state.iam.get_principal(&access_key).unwrap();
+    assert!(principal.is_peer());
+    assert!(
+        myfsio_server::middleware::ui_authorize(&state, &principal, "b", "read", None, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        myfsio_server::middleware::ui_authorize_list(&state, &principal, "b", "")
+            .await
+            .is_err()
+    );
+    assert!(!myfsio_server::middleware::ui_can_see_bucket(&state, &principal, "b").await);
+}
