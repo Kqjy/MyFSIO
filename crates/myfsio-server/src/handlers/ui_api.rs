@@ -1222,6 +1222,13 @@ async fn has_pdf_magic(state: &AppState, bucket: &str, key: &str) -> Result<bool
         let Some(enc_svc) = state.encryption.as_ref() else {
             return Ok(false);
         };
+        if enc_meta.encrypted_data_key.is_none() || enc_meta.plaintext_size.is_some_and(|n| n < 5) {
+            return Ok(false);
+        }
+        let magic_range = match (enc_meta.chunk_size, enc_meta.plaintext_size) {
+            (Some(_), Some(_)) => Some((0, 4)),
+            _ => None,
+        };
         let (obj_path, materialized) =
             if all_meta.contains_key(myfsio_storage::segments::META_KEY_SEGMENTS) {
                 let path = state.storage.materialize_object_to_tmp(bucket, key).await?;
@@ -1230,7 +1237,7 @@ async fn has_pdf_magic(state: &AppState, bucket: &str, key: &str) -> Result<bool
                 (state.storage.get_object_path(bucket, key).await?, None)
             };
         let result = match enc_svc
-            .decrypt_object_stream(&obj_path, &enc_meta, None, None, false)
+            .decrypt_object_stream(&obj_path, &enc_meta, None, magic_range, false)
             .await
         {
             Ok(stream) => read_pdf_magic(stream).await,
@@ -2985,6 +2992,14 @@ pub async fn complete_multipart_upload(
         Err(err) => return storage_json_error(err),
     };
     let pending_sse = super::multipart::pending_multipart_sse_context(&pending_manifest);
+    if pending_manifest.contains_key(myfsio_common::constants::MULTIPART_PENDING_SSE_ALG)
+        && pending_sse.is_none()
+    {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Multipart upload carries invalid pending encryption metadata",
+        );
+    }
     if let Some(enc_ctx) = pending_sse.as_ref() {
         let _disk_permit = match super::multipart::acquire_disk_write_permit(&state).await {
             Ok(permit) => permit,

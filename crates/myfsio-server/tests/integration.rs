@@ -22002,3 +22002,138 @@ async fn test_ui_upload_accepts_empty_file() {
         .unwrap();
     assert_eq!(meta.size, 0);
 }
+
+async fn archived_version_count(
+    state: &myfsio_server::state::AppState,
+    bucket: &str,
+    key: &str,
+) -> usize {
+    state
+        .storage
+        .list_object_versions(bucket, key)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|v| !v.is_delete_marker)
+        .count()
+}
+
+async fn put_versioned_twice(state: &myfsio_server::state::AppState, bucket: &str, key: &str) {
+    state.storage.create_bucket(bucket).await.unwrap();
+    state.storage.set_versioning(bucket, true).await.unwrap();
+    put_website_object(state, bucket, key, "one", "text/plain").await;
+    put_website_object(state, bucket, key, "two", "text/plain").await;
+    assert!(archived_version_count(state, bucket, key).await > 0);
+}
+
+async fn ui_delete_object(
+    state: &myfsio_server::state::AppState,
+    bucket: &str,
+    key: &str,
+    form: &str,
+) -> StatusCode {
+    let (session_id, csrf) = authenticated_ui_session(state);
+    myfsio_server::create_ui_router(state.clone())
+        .oneshot(ui_body_request(
+            Method::POST,
+            &format!("/ui/buckets/{}/objects/{}/delete", bucket, key),
+            &session_id,
+            &csrf,
+            "application/x-www-form-urlencoded",
+            Body::from(form.to_string()),
+        ))
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn test_ui_delete_object_purge_versions_flag() {
+    let (state, _tmp) = test_ui_state();
+    put_versioned_twice(&state, "ui-del-keep", "a.txt").await;
+    assert_eq!(
+        ui_delete_object(&state, "ui-del-keep", "a.txt", "").await,
+        StatusCode::OK
+    );
+    assert!(state
+        .storage
+        .head_object("ui-del-keep", "a.txt")
+        .await
+        .is_err());
+    assert!(archived_version_count(&state, "ui-del-keep", "a.txt").await > 0);
+
+    put_versioned_twice(&state, "ui-del-purge", "a.txt").await;
+    assert_eq!(
+        ui_delete_object(&state, "ui-del-purge", "a.txt", "purge_versions=1").await,
+        StatusCode::OK
+    );
+    assert!(state
+        .storage
+        .head_object("ui-del-purge", "a.txt")
+        .await
+        .is_err());
+    assert!(archived_version_count(&state, "ui-del-purge", "a.txt").await == 0);
+}
+
+#[tokio::test]
+async fn test_ui_archived_purge_key_containing_restore_segment() {
+    let (state, _tmp) = test_ui_state();
+    let key = "dir/restore/file.txt";
+    put_versioned_twice(&state, "ui-arch-purge", key).await;
+    state
+        .storage
+        .delete_object("ui-arch-purge", key)
+        .await
+        .unwrap();
+    assert!(archived_version_count(&state, "ui-arch-purge", key).await > 0);
+    let (session_id, csrf) = authenticated_ui_session(&state);
+    let resp = myfsio_server::create_ui_router(state.clone())
+        .oneshot(ui_body_request(
+            Method::POST,
+            &format!("/ui/buckets/ui-arch-purge/archived/{}/purge", key),
+            &session_id,
+            &csrf,
+            "application/x-www-form-urlencoded",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(archived_version_count(&state, "ui-arch-purge", key).await == 0);
+}
+
+#[tokio::test]
+async fn test_ui_preview_sse_c_pdf_is_unsupported() {
+    let (state, _tmp) = test_ui_state_encrypted().await;
+    state.storage.create_bucket("ui-pdf-ssec").await.unwrap();
+    let (key_b64, key_md5) = sse_c_triplet(&[7u8; 32]);
+    let resp = myfsio_server::create_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/ui-pdf-ssec/doc.pdf")
+                .header("x-access-key", TEST_ACCESS_KEY)
+                .header("x-secret-key", TEST_SECRET_KEY)
+                .header("content-type", "application/pdf")
+                .header("x-amz-server-side-encryption-customer-algorithm", "AES256")
+                .header("x-amz-server-side-encryption-customer-key", key_b64)
+                .header("x-amz-server-side-encryption-customer-key-MD5", key_md5)
+                .body(Body::from("%PDF-1.4\n%%EOF\n"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "got {}", resp.status());
+
+    let (session_id, _csrf) = authenticated_ui_session(&state);
+    let resp = myfsio_server::create_ui_router(state.clone())
+        .oneshot(ui_request(
+            Method::GET,
+            "/ui/buckets/ui-pdf-ssec/objects/doc.pdf/preview",
+            &session_id,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
