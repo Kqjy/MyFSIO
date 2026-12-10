@@ -735,7 +735,10 @@ impl PeerAdminClient {
             None => host.clone(),
         };
         let canonical_uri = parsed.path().to_string();
-        if !canonical_uri.starts_with(RELAY_PATH_PREFIX) {
+        if !canonical_uri.starts_with(RELAY_PATH_PREFIX)
+            || canonical_uri.len() <= RELAY_PATH_PREFIX.len()
+            || parsed.fragment().is_some()
+        {
             return Err(format!("relay path must stay under {}", RELAY_PATH_PREFIX));
         }
 
@@ -854,7 +857,7 @@ impl PeerAdminClient {
             other => return Err(format!("unsupported method: {}", other)),
         };
 
-        let mut req = self.http_client()?.request(req_method, &url);
+        let mut req = self.http_client()?.request(req_method, parsed);
         for (k, v) in &header_pairs {
             req = req.header(k, v);
         }
@@ -905,11 +908,20 @@ pub fn check_endpoint_scheme(endpoint: &str, require_https: bool) -> Result<(), 
 }
 
 pub fn is_safe_relay_sub_path(sub_path: &str) -> bool {
-    if sub_path.is_empty() || sub_path.contains('\\') {
+    if sub_path.is_empty()
+        || sub_path
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'\\' | b'?' | b'#'))
+    {
         return false;
     }
     let lowered = sub_path.to_ascii_lowercase();
-    if lowered.contains("%2f") || lowered.contains("%5c") || lowered.contains("%2e") {
+    if [
+        "%2f", "%5c", "%2e", "%00", "%09", "%0a", "%0d", "%3f", "%23", "%7f",
+    ]
+    .iter()
+    .any(|encoded| lowered.contains(encoded))
+    {
         return false;
     }
     sub_path
@@ -927,7 +939,7 @@ async fn read_capped_body(mut resp: reqwest::Response, limit: usize) -> Result<V
         .await
         .map_err(|e| format!("body read failed: {}", e))?
     {
-        if buf.len() + chunk.len() > limit {
+        if buf.len().saturating_add(chunk.len()) > limit {
             return Err(format!("peer response exceeds {} bytes", limit));
         }
         buf.extend_from_slice(&chunk);
@@ -977,8 +989,142 @@ mod tests {
             "a%2Fb",
             "a\\..\\b",
             "a/",
+            ".\t.",
+            "sites/.\n./iam",
+            "a\rb",
+            "a\u{7f}b",
+            "a?x=1",
+            "a#frag",
+            "a%3fb",
+            "a%23b",
+            "a%09b",
+            "a%00b",
+            "a%0Ab",
+            "a%0db",
         ] {
             assert!(!is_safe_relay_sub_path(bad), "{}", bad);
+        }
+    }
+
+    fn test_connection(endpoint: &str) -> RemoteConnection {
+        RemoteConnection {
+            id: "c1".to_string(),
+            name: "c1".to_string(),
+            endpoint_url: endpoint.to_string(),
+            access_key: "AK".to_string(),
+            secret_key: "SK".to_string(),
+            region: "us-east-1".to_string(),
+            tuning: None,
+        }
+    }
+
+    async fn relay(
+        client: &PeerAdminClient,
+        endpoint: &str,
+        path: &str,
+    ) -> Result<RelayResponse, String> {
+        client
+            .relay_request(
+                endpoint,
+                "GET",
+                path,
+                &test_connection(endpoint),
+                Vec::new(),
+                None,
+                "psk",
+                "site-a",
+                "admin",
+                "idem",
+                "corr",
+            )
+            .await
+    }
+
+    async fn serve_once(response: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(&response).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    fn http_response(headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut out =
+            format!("HTTP/1.1 200 OK\r\nconnection: close\r\n{}\r\n", headers).into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    async fn fetch_body(response: Vec<u8>, limit: usize) -> Result<Vec<u8>, String> {
+        let url = serve_once(response).await;
+        let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+        read_capped_body(resp, limit).await
+    }
+
+    #[tokio::test]
+    async fn capped_body_rejects_oversized_content_length() {
+        let body = vec![b'x'; 32];
+        let resp = http_response("content-length: 32\r\n", &body);
+        assert!(fetch_body(resp, 16).await.unwrap_err().contains("exceeds"));
+    }
+
+    #[tokio::test]
+    async fn capped_body_rejects_oversized_stream_without_length() {
+        let body = vec![b'x'; 32];
+        let resp = http_response("", &body);
+        assert!(fetch_body(resp, 16).await.unwrap_err().contains("exceeds"));
+    }
+
+    #[tokio::test]
+    async fn capped_body_accepts_body_at_limit() {
+        let body = vec![b'x'; 16];
+        let resp = http_response("content-length: 16\r\n", &body);
+        assert_eq!(fetch_body(resp, 16).await.unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn relay_request_refuses_plain_http_when_https_required() {
+        let client = PeerAdminClient::new(Duration::from_secs(1), Duration::from_secs(1), true)
+            .with_require_https(true);
+        let err = relay(&client, "http://127.0.0.1:1", "/myfsio/admin/peer/sites")
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("PEER_REQUIRE_HTTPS"));
+        let status = client
+            .fetch_admin_status(
+                "http://127.0.0.1:1",
+                "/myfsio/admin/sites",
+                &test_connection("http://127.0.0.1:1"),
+            )
+            .await;
+        assert!(
+            matches!(status, PeerAdminStatus::Unreachable(ref e) if e.contains("PEER_REQUIRE_HTTPS"))
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_request_refuses_paths_outside_relay_prefix() {
+        let client = PeerAdminClient::new(Duration::from_secs(1), Duration::from_secs(1), true);
+        for path in [
+            "/myfsio/admin/peer/../iam/users",
+            "/myfsio/admin/peer/sites/.\t./../../iam",
+            "/myfsio/admin/peer/",
+            "/myfsio/admin/peer/#frag",
+            "/myfsio/admin/iam/users",
+        ] {
+            let err = relay(&client, "http://127.0.0.1:1", path)
+                .await
+                .err()
+                .unwrap();
+            assert!(err.contains("relay path"), "{}: {}", path, err);
         }
     }
 

@@ -302,6 +302,12 @@ async fn rate_limit_default_and_admin_are_independent() {
 }
 
 fn test_ui_state() -> (myfsio_server::state::AppState, tempfile::TempDir) {
+    test_ui_state_with(|_| {})
+}
+
+fn test_ui_state_with(
+    adjust: impl FnOnce(&mut myfsio_server::config::ServerConfig),
+) -> (myfsio_server::state::AppState, tempfile::TempDir) {
     let tmp = tempfile::TempDir::new().unwrap();
     let iam_path = tmp.path().join(".myfsio.sys").join("config");
     std::fs::create_dir_all(&iam_path).unwrap();
@@ -375,6 +381,8 @@ fn test_ui_state() -> (myfsio_server::state::AppState, tempfile::TempDir) {
         allow_legacy_header_auth: true,
         ..myfsio_server::config::ServerConfig::default()
     };
+    let mut config = config;
+    adjust(&mut config);
     (myfsio_server::state::AppState::new(config), tmp)
 }
 
@@ -1348,7 +1356,15 @@ fn wizard_test_state(
     site_id: &str,
     connection_id: &str,
 ) -> (myfsio_server::state::AppState, tempfile::TempDir) {
-    let (state, tmp) = test_ui_state();
+    wizard_test_state_with(site_id, connection_id, |_| {})
+}
+
+fn wizard_test_state_with(
+    site_id: &str,
+    connection_id: &str,
+    adjust: impl FnOnce(&mut myfsio_server::config::ServerConfig),
+) -> (myfsio_server::state::AppState, tempfile::TempDir) {
+    let (state, tmp) = test_ui_state_with(adjust);
     state
         .connections
         .add(myfsio_server::stores::connections::RemoteConnection {
@@ -21468,4 +21484,91 @@ async fn test_object_lock_headers_are_validated_strictly() {
             value
         );
     }
+}
+
+fn ui_get_request(uri: &str, session_id: &str) -> Request<Body> {
+    Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header("accept", "application/json")
+        .header(
+            "cookie",
+            format!(
+                "{}={}",
+                myfsio_server::session::SESSION_COOKIE_NAME,
+                session_id
+            ),
+        )
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_ui_peer_health_refuses_plain_http_when_https_required() {
+    let (state, _tmp) = wizard_test_state_with("https-peer", "https-conn", |config| {
+        config.peer_require_https = true;
+    });
+    let (session_id, _csrf) = authenticated_ui_session(&state);
+    let app = myfsio_server::create_ui_router(state);
+    let resp = app
+        .oneshot(ui_get_request(
+            "/ui/sites/peers/https-peer/health",
+            &session_id,
+        ))
+        .await
+        .unwrap();
+    let body = response_json(resp).await;
+    assert_eq!(body["is_healthy"], serde_json::json!(false), "{}", body);
+    assert!(body.to_string().contains("PEER_REQUIRE_HTTPS"), "{}", body);
+}
+
+#[tokio::test]
+async fn test_ui_peer_bidirectional_status_refuses_plain_http_when_https_required() {
+    let (state, _tmp) = wizard_test_state_with("https-peer", "https-conn", |config| {
+        config.peer_require_https = true;
+    });
+    let (session_id, _csrf) = authenticated_ui_session(&state);
+    let app = myfsio_server::create_ui_router(state);
+    let resp = app
+        .oneshot(ui_get_request(
+            "/ui/sites/peers/https-peer/bidirectional-status",
+            &session_id,
+        ))
+        .await
+        .unwrap();
+    let body = response_json(resp).await;
+    let text = body.to_string();
+    assert!(text.contains("INSECURE_ENDPOINT"), "{}", text);
+    assert!(!text.contains("REMOTE_UNREACHABLE"), "{}", text);
+}
+
+#[tokio::test]
+async fn test_ui_add_and_update_peer_reject_plain_http_when_https_required() {
+    let (state, _tmp) = wizard_test_state_with("https-peer", "https-conn", |config| {
+        config.peer_require_https = true;
+    });
+    let (session_id, csrf) = authenticated_ui_session(&state);
+    let app = myfsio_server::create_ui_router(state.clone());
+    for uri in ["/ui/sites/peers", "/ui/sites/peers/https-peer/update"] {
+        let mut req = browser_form_request(
+            uri,
+            Some(&session_id),
+            &format!(
+                "csrf_token={}&site_id=new-peer&endpoint=http%3A%2F%2Fpeer.example.org",
+                csrf
+            ),
+        );
+        req.headers_mut()
+            .insert("accept", "application/json".parse().unwrap());
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{}", uri);
+        let body = response_json(resp).await;
+        assert!(body.to_string().contains("PEER_REQUIRE_HTTPS"), "{}", body);
+    }
+    let registry = state.site_registry.as_ref().unwrap();
+    assert!(registry.get_peer("new-peer").is_none());
+    assert_eq!(
+        registry.get_peer("https-peer").unwrap().endpoint,
+        "http://peer.example.com"
+    );
 }

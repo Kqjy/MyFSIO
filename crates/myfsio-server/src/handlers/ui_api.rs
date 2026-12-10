@@ -1964,8 +1964,15 @@ async fn peer_health_payload(state: &AppState, site_id: &str) -> Result<Value, R
 
     if let Some(connection_id) = peer.connection_id.as_deref() {
         if let Some(connection) = state.connections.get(connection_id) {
-            healthy = state.replication.check_endpoint(&connection).await;
-            if !healthy {
+            if let Err(message) = crate::services::peer_admin::check_endpoint_scheme(
+                &connection.endpoint_url,
+                state.config.peer_require_https,
+            ) {
+                error = Some(message);
+            } else {
+                healthy = state.replication.check_endpoint(&connection).await;
+            }
+            if !healthy && error.is_none() {
                 error = Some(format!(
                     "Cannot reach endpoint: {}",
                     connection.endpoint_url
@@ -2185,6 +2192,20 @@ pub async fn peer_bidirectional_status(
                 "severity": "warning",
             }),
         );
+    }
+    if let Err(message) = crate::services::peer_admin::check_endpoint_scheme(
+        &connection.endpoint_url,
+        state.config.peer_require_https,
+    ) {
+        push_issue(
+            &mut result,
+            json!({
+                "code": "INSECURE_ENDPOINT",
+                "message": message,
+                "severity": "error",
+            }),
+        );
+        return Json(result).into_response();
     }
     if !state.replication.check_endpoint(&connection).await {
         push_issue(

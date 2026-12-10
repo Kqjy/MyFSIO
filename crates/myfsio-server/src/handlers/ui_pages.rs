@@ -1978,6 +1978,21 @@ pub async fn add_peer_site(
         return Redirect::to("/ui/sites").into_response();
     }
 
+    if let Err(message) = crate::services::peer_admin::check_endpoint_scheme(
+        &endpoint,
+        state.config.peer_require_https,
+    ) {
+        if wants_json {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({ "error": message })),
+            )
+                .into_response();
+        }
+        session.write(|s| s.push_flash("danger", message));
+        return Redirect::to("/ui/sites").into_response();
+    }
+
     if !state.config.allow_internal_endpoints {
         if let Err(reason) =
             crate::services::endpoint_guard::guard_external_endpoint_async(&endpoint).await
@@ -2146,6 +2161,21 @@ pub async fn update_peer_site(
     let endpoint = form.endpoint.trim().to_string();
     if endpoint.is_empty() {
         let message = "Endpoint is required.".to_string();
+        if wants_json {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({ "error": message })),
+            )
+                .into_response();
+        }
+        session.write(|s| s.push_flash("danger", message));
+        return Redirect::to("/ui/sites").into_response();
+    }
+
+    if let Err(message) = crate::services::peer_admin::check_endpoint_scheme(
+        &endpoint,
+        state.config.peer_require_https,
+    ) {
         if wants_json {
             return (
                 StatusCode::BAD_REQUEST,
