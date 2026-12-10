@@ -200,6 +200,7 @@ window.BucketDetailUpload = (function() {
           }
 
           const partData = await partResp.json();
+          if (signal.aborted) throw new Error('Upload cancelled');
           parts.push({ part_number: partNumber, etag: partData.etag });
           uploadedBytes += chunk.size;
 
@@ -208,6 +209,7 @@ window.BucketDetailUpload = (function() {
           updateTray();
         }
 
+        if (signal.aborted) throw new Error('Upload cancelled');
         updateProgressItem(progressItem, { status: 'completing', loaded: file.size, total: file.size });
         const completeResp = await fetch(completeUrl, {
           method: 'POST',
@@ -293,6 +295,7 @@ window.BucketDetailUpload = (function() {
     };
 
     const uploadSingleFile = async ({ file, objectKey, metadata, progressItem }) => {
+      const sessionId = uploadSessionId;
       const shouldUseMultipart = file.size >= MULTIPART_THRESHOLD && multipartInitUrl;
       progressItem.scrollIntoView({ block: 'nearest' });
       try {
@@ -306,7 +309,8 @@ window.BucketDetailUpload = (function() {
         updateProgressItem(progressItem, { state: 'success', loaded: file.size, total: file.size });
         return result;
       } catch (err) {
-        updateProgressItem(progressItem, { state: uploadCancelled ? 'cancelled' : 'error', error: err.message });
+        const cancelled = uploadCancelled || sessionId !== uploadSessionId;
+        updateProgressItem(progressItem, { state: cancelled ? 'cancelled' : 'error', error: err.message });
         throw err;
       }
     };
@@ -339,8 +343,10 @@ window.BucketDetailUpload = (function() {
 
         try {
           await uploadSingleFile(item);
+          if (!isCurrent()) break;
           uploadSuccessFiles.push(item.file.name);
         } catch (error) {
+          if (!isCurrent()) break;
           uploadErrorFiles.push({ name: item.file.name, error: error.message || 'Unknown error' });
         }
         ctx.clearVersionsCache();
@@ -405,6 +411,7 @@ window.BucketDetailUpload = (function() {
     };
 
     const cancelAllUploads = async () => {
+      const completedBeforeCancel = uploadStats.completedFiles;
       uploadCancelled = true;
       uploadAbortController.abort();
 
@@ -413,26 +420,28 @@ window.BucketDetailUpload = (function() {
       });
       activeXHRs = [];
 
-      if (activeMultipartUpload) {
-        const { abortUrl } = activeMultipartUpload;
-        try {
-          await fetch(abortUrl, { method: 'DELETE', headers: { 'X-CSRFToken': csrfToken() } });
-        } catch { }
-        activeMultipartUpload = null;
-      }
+      const multipartToAbort = activeMultipartUpload;
+      activeMultipartUpload = null;
 
       uploadQueue.forEach(item => updateProgressItem(item.progressItem, { state: 'cancelled' }));
       uploadQueue = [];
       isUploading = false;
       trayTitle.textContent = 'Upload cancelled';
-      traySummary.textContent = `${uploadStats.completedFiles} of ${plural(uploadStats.totalFiles, 'file')} uploaded`;
+      traySummary.textContent = `${completedBeforeCancel} of ${plural(uploadStats.totalFiles, 'file')} uploaded`;
       tray.dataset.state = 'cancelled';
       updateTray();
       refreshUploadDropLabel();
 
       ctx.showMessage({ title: 'Upload cancelled', body: 'All uploads have been cancelled.', variant: 'info' });
+
+      if (multipartToAbort) {
+        try {
+          await fetch(multipartToAbort.abortUrl, { method: 'DELETE', headers: { 'X-CSRFToken': csrfToken() } });
+        } catch { }
+      }
+
       ctx.loadObjects(false);
-      if (uploadStats.completedFiles > 0) ctx.refreshBucketUsage();
+      if (completedBeforeCancel > 0) ctx.refreshBucketUsage();
     };
 
     const dismissTray = () => {

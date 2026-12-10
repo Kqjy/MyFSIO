@@ -2829,7 +2829,8 @@
     replicationMonitorController?.abort();
     window.pollingManager?.stop('replication');
     replicationMonitorController = new AbortController();
-    const listenerOptions = { signal: replicationMonitorController.signal };
+    const signal = replicationMonitorController.signal;
+    const listenerOptions = { signal };
     const replicationStatsContainer = document.getElementById('replication-stats-cards');
     if (replicationStatsContainer) {
       const statusEndpoint = replicationStatsContainer.dataset.statusEndpoint;
@@ -2989,9 +2990,10 @@
 
       const loadReplicationStats = async () => {
         try {
-          const resp = await fetch(statusEndpoint);
+          const resp = await fetch(statusEndpoint, { signal });
           if (!resp.ok) throw new Error('Failed to fetch stats');
           const data = await resp.json();
+          if (signal.aborted) return;
 
           if (data.endpoint_healthy === false) {
             if (endpointWarning) {
@@ -3042,6 +3044,7 @@
           renderAmbientStrip(data);
           ensurePollMode(data.current_run ? 'active' : 'idle');
         } catch (err) {
+          if (signal.aborted) return;
           console.error('Failed to load replication stats:', err);
           if (syncedEl) syncedEl.textContent = '—';
           if (pendingEl) pendingEl.textContent = '—';
@@ -3118,9 +3121,10 @@
         const limit = failuresExpanded ? 50 : 5;
 
         try {
-          const resp = await fetch(`${endpoint}?limit=${limit}`);
+          const resp = await fetch(`${endpoint}?limit=${limit}`, { signal });
           if (!resp.ok) throw new Error('Failed to fetch failures');
           const data = await resp.json();
+          if (signal.aborted) return;
 
           currentFailures = data.failures;
           const total = data.total;
@@ -3142,6 +3146,7 @@
             failuresCard.classList.add('is-hidden');
           }
         } catch (err) {
+          if (signal.aborted) return;
           console.error('Failed to load replication failures:', err);
         }
       };
@@ -3291,6 +3296,8 @@
       }, listenerOptions);
 
       loadReplicationFailures();
+    } else {
+      window.__myfsioShowOptimisticRun = null;
     }
   }
   initReplicationMonitoring();
