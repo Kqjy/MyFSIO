@@ -33,8 +33,10 @@ window.BucketDetailUpload = (function() {
     const multipartAbortTemplate = uploadForm.dataset.multipartAbortTemplate;
 
     let isUploading = false;
-    let isProcessingQueue = false;
+    let processingSessionId = 0;
     let uploadCancelled = false;
+    let uploadSessionId = 0;
+    let uploadAbortController = new AbortController();
     let uploadQueue = [];
     let activeXHRs = [];
     let activeMultipartUpload = null;
@@ -134,13 +136,15 @@ window.BucketDetailUpload = (function() {
     };
 
     const uploadMultipart = async (file, objectKey, metadata, progressItem) => {
-      if (uploadCancelled) throw new Error('Upload cancelled');
+      const { signal } = uploadAbortController;
+      if (signal.aborted) throw new Error('Upload cancelled');
 
       updateProgressItem(progressItem, { status: 'starting', loaded: 0, total: file.size });
       const initResp = await fetch(multipartInitUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken() },
-        body: JSON.stringify({ object_key: objectKey, metadata })
+        body: JSON.stringify({ object_key: objectKey, metadata }),
+        signal
       });
       if (!initResp.ok) {
         const err = await initResp.json().catch(() => ({}));
@@ -152,6 +156,10 @@ window.BucketDetailUpload = (function() {
       const completeUrl = multipartCompleteTemplate.replace('UPLOAD_ID_PLACEHOLDER', upload_id);
       const abortUrl = multipartAbortTemplate.replace('UPLOAD_ID_PLACEHOLDER', upload_id);
 
+      if (signal.aborted) {
+        fetch(abortUrl, { method: 'DELETE', headers: { 'X-CSRFToken': csrfToken() } }).catch(() => { });
+        throw new Error('Upload cancelled');
+      }
       activeMultipartUpload = { upload_id, abortUrl };
 
       const parts = [];
@@ -160,7 +168,7 @@ window.BucketDetailUpload = (function() {
 
       try {
         for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
-          if (uploadCancelled) throw new Error('Upload cancelled');
+          if (signal.aborted) throw new Error('Upload cancelled');
 
           const start = (partNumber - 1) * CHUNK_SIZE;
           const end = Math.min(start + CHUNK_SIZE, file.size);
@@ -180,10 +188,11 @@ window.BucketDetailUpload = (function() {
               'X-CSRFToken': csrfToken(),
               'Content-Type': 'application/octet-stream'
             },
-            body: chunk
+            body: chunk,
+            signal
           });
 
-          if (uploadCancelled) throw new Error('Upload cancelled');
+          if (signal.aborted) throw new Error('Upload cancelled');
 
           if (!partResp.ok) {
             const err = await partResp.json().catch(() => ({}));
@@ -203,7 +212,8 @@ window.BucketDetailUpload = (function() {
         const completeResp = await fetch(completeUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken() },
-          body: JSON.stringify({ parts })
+          body: JSON.stringify({ parts }),
+          signal
         });
 
         if (!completeResp.ok) {
@@ -211,15 +221,15 @@ window.BucketDetailUpload = (function() {
           throw new Error(err.error || 'Failed to complete upload');
         }
 
-        activeMultipartUpload = null;
+        if (activeMultipartUpload?.upload_id === upload_id) activeMultipartUpload = null;
         return await completeResp.json();
       } catch (err) {
-        if (!uploadCancelled) {
+        if (!signal.aborted) {
           try {
             await fetch(abortUrl, { method: 'DELETE', headers: { 'X-CSRFToken': csrfToken() } });
           } catch { }
         }
-        activeMultipartUpload = null;
+        if (activeMultipartUpload?.upload_id === upload_id) activeMultipartUpload = null;
         throw err;
       }
     };
@@ -317,10 +327,12 @@ window.BucketDetailUpload = (function() {
     };
 
     const processUploadQueue = async () => {
-      if (isProcessingQueue) return;
-      isProcessingQueue = true;
+      const sessionId = uploadSessionId;
+      if (processingSessionId === sessionId) return;
+      processingSessionId = sessionId;
+      const isCurrent = () => sessionId === uploadSessionId && !uploadCancelled;
 
-      while (uploadQueue.length > 0 && !uploadCancelled) {
+      while (uploadQueue.length > 0 && isCurrent()) {
         const item = uploadQueue.shift();
         uploadStats.currentFileLoaded = 0;
         updateTray();
@@ -333,16 +345,16 @@ window.BucketDetailUpload = (function() {
         }
         ctx.clearVersionsCache();
 
-        if (uploadCancelled) break;
+        if (!isCurrent()) break;
         uploadStats.uploadedBytes += item.file.size;
         uploadStats.completedFiles++;
         uploadStats.currentFileLoaded = 0;
         updateTray();
       }
 
-      isProcessingQueue = false;
+      if (processingSessionId === sessionId) processingSessionId = 0;
 
-      if (uploadQueue.length === 0 && !uploadCancelled) {
+      if (uploadQueue.length === 0 && isCurrent()) {
         finishUploadSession();
       }
     };
@@ -394,6 +406,7 @@ window.BucketDetailUpload = (function() {
 
     const cancelAllUploads = async () => {
       uploadCancelled = true;
+      uploadAbortController.abort();
 
       activeXHRs.forEach(xhr => {
         try { xhr.abort(); } catch { }
@@ -443,6 +456,8 @@ window.BucketDetailUpload = (function() {
       if (!isUploading) {
         isUploading = true;
         uploadCancelled = false;
+        uploadSessionId++;
+        uploadAbortController = new AbortController();
         uploadSuccessFiles = [];
         uploadErrorFiles = [];
         uploadStats = { totalFiles: 0, completedFiles: 0, totalBytes: 0, uploadedBytes: 0, currentFileLoaded: 0 };
