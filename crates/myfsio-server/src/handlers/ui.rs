@@ -95,6 +95,9 @@ pub async fn login_submit(
 }
 
 fn is_allowed_redirect(target: &str, allowed_hosts: &[String]) -> bool {
+    if !target.bytes().all(|b| b.is_ascii_graphic()) {
+        return false;
+    }
     if target == "/ui" || target.starts_with("/ui/") {
         return true;
     }
@@ -411,6 +414,17 @@ mod tests {
 
     fn allowed() -> Vec<String> {
         vec!["allowed.example".to_string()]
+    }
+
+    #[test]
+    fn rejects_non_ascii_and_control_characters() {
+        assert!(!is_allowed_redirect("/ui/caf\u{e9}", &allowed()));
+        assert!(!is_allowed_redirect("/ui/a\r\nSet-Cookie: x=1", &allowed()));
+        assert!(!is_allowed_redirect("/ui/a b", &allowed()));
+        assert!(!is_allowed_redirect(
+            "https://allowed.example/\u{7f}",
+            &allowed()
+        ));
     }
 
     #[test]

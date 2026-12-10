@@ -135,7 +135,8 @@ impl SystemMetricsService {
 
     pub async fn get_history(&self, hours: Option<u64>) -> Vec<SystemMetricsSnapshot> {
         let mut history = self.history.read().await.clone();
-        prune_history(&mut history, hours.unwrap_or(self.config.retention_hours));
+        let retention = self.config.retention_hours.max(1);
+        prune_history(&mut history, hours.unwrap_or(retention).min(retention));
         history
     }
 
@@ -145,7 +146,7 @@ impl SystemMetricsService {
         points: Option<usize>,
     ) -> SystemMetricsHistory {
         let end = Utc::now();
-        let start = end - chrono::Duration::hours(hours as i64);
+        let start = history_cutoff(end, hours.min(self.config.retention_hours.max(1)));
         let mut history = self.history.read().await.clone();
         history.retain(|item| item.timestamp > start && item.timestamp <= end);
         aggregate_history(history, start, end, clamp_history_points(points))
@@ -209,8 +210,16 @@ impl SystemMetricsService {
 }
 
 fn prune_history(history: &mut Vec<SystemMetricsSnapshot>, retention_hours: u64) {
-    let cutoff = Utc::now() - chrono::Duration::hours(retention_hours as i64);
+    let cutoff = history_cutoff(Utc::now(), retention_hours);
     history.retain(|item| item.timestamp > cutoff);
+}
+
+fn history_cutoff(end: DateTime<Utc>, hours: u64) -> DateTime<Utc> {
+    i64::try_from(hours)
+        .ok()
+        .and_then(chrono::Duration::try_hours)
+        .and_then(|span| end.checked_sub_signed(span))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
 fn clamp_history_points(points: Option<usize>) -> usize {
@@ -555,6 +564,16 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn huge_hours_do_not_panic() {
+        let tmp = tempdir().unwrap();
+        let metrics = service(tmp.path());
+        assert!(metrics.get_history(Some(u64::MAX)).await.is_empty());
+        metrics.get_history_aggregated(u64::MAX, None).await;
+        let end = Utc::now();
+        assert_eq!(history_cutoff(end, u64::MAX), DateTime::<Utc>::MIN_UTC);
+    }
 
     fn service(root: &Path) -> SystemMetricsService {
         SystemMetricsService::new(

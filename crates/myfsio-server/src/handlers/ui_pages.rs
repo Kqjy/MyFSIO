@@ -5,7 +5,6 @@ use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use futures::StreamExt;
-use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tera::Context;
 
@@ -223,11 +222,9 @@ async fn parse_form_any(
         .to_ascii_lowercase()
         .starts_with("multipart/form-data");
 
-    let bytes = body
-        .collect()
+    let bytes = axum::body::to_bytes(body, PARSE_FORM_BODY_LIMIT)
         .await
-        .map_err(|e| format!("Failed to read request body: {}", e))?
-        .to_bytes();
+        .map_err(|e| format!("Failed to read request body: {}", e))?;
 
     if is_multipart {
         let boundary = multer::parse_boundary(&content_type)
@@ -261,8 +258,19 @@ async fn parse_form_any(
     }
 }
 
+const PARSE_FORM_BODY_LIMIT: usize = 1 << 20;
+
 fn bucket_tab_redirect(bucket_name: &str, tab: &str) -> Response {
-    Redirect::to(&format!("/ui/buckets/{}?tab={}", bucket_name, tab)).into_response()
+    Redirect::to(&format!(
+        "/ui/buckets/{}?tab={}",
+        encode_path_component(bucket_name),
+        encode_path_component(tab)
+    ))
+    .into_response()
+}
+
+fn encode_path_component(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
 fn default_public_policy(bucket_name: &str) -> String {
@@ -2106,7 +2114,10 @@ pub async fn add_peer_site(
     let message = format!("Peer site '{}' added.", site_id);
     if wants_json {
         let redirect = if has_connection {
-            Some(format!("/ui/replication/new?site_id={}", site_id))
+            Some(format!(
+                "/ui/replication/new?site_id={}",
+                encode_path_component(&site_id)
+            ))
         } else {
             None
         };
@@ -2119,7 +2130,11 @@ pub async fn add_peer_site(
     }
     session.write(|s| s.push_flash("success", message));
     if has_connection {
-        return Redirect::to(&format!("/ui/replication/new?site_id={}", site_id)).into_response();
+        return Redirect::to(&format!(
+            "/ui/replication/new?site_id={}",
+            encode_path_component(&site_id)
+        ))
+        .into_response();
     }
     Redirect::to("/ui/sites").into_response()
 }
@@ -4484,7 +4499,10 @@ pub async fn update_bucket_policy(
     {
         return resp;
     }
-    let redirect_url = format!("/ui/buckets/{}?tab=permissions", bucket_name);
+    let redirect_url = format!(
+        "/ui/buckets/{}?tab=permissions",
+        encode_path_component(&bucket_name)
+    );
     let mut config = match state.storage.get_bucket_config(&bucket_name).await {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -4856,6 +4874,7 @@ mod history_format_tests {
 #[cfg(test)]
 mod config_persistence_tests {
     use super::*;
+    use http_body_util::BodyExt;
     use crate::config::ServerConfig;
     use crate::session::SessionData;
 
@@ -5033,6 +5052,22 @@ mod config_persistence_tests {
         assert_eq!(
             store.get_bucket("kept.example.com"),
             Some("site-bucket".to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::bucket_tab_redirect;
+    use axum::http::header;
+
+    #[test]
+    fn bucket_tab_redirect_encodes_unsafe_names() {
+        let response = bucket_tab_redirect("caf\u{e9}\r\n&x#y", "permissions");
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        assert_eq!(
+            location,
+            "/ui/buckets/caf%C3%A9%0D%0A%26x%23y?tab=permissions"
         );
     }
 }

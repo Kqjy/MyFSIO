@@ -2465,6 +2465,8 @@ struct MultipartInitPayload {
     metadata: Option<HashMap<String, String>>,
 }
 
+const UI_SINGLE_UPLOAD_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+
 pub async fn upload_object(
     State(state): State<AppState>,
     Extension(session): Extension<SessionHandle>,
@@ -2491,13 +2493,26 @@ pub async fn upload_object(
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Missing multipart boundary"),
     };
 
+    if let Err(resp) = ensure_ui_authorized(
+        &state,
+        &session,
+        &bucket_name,
+        "write",
+        Some("s3:PutObject"),
+        None,
+    )
+    .await
+    {
+        return resp;
+    }
+
     let stream = BodyStream::new(body)
         .map_ok(|frame| frame.into_data().unwrap_or_default())
         .map_err(std::io::Error::other);
     let constraints = multer::Constraints::new().size_limit(
         multer::SizeLimit::new()
             .per_field(handlers::POST_FORM_FIELD_LIMIT)
-            .for_field("object", u64::MAX),
+            .for_field("object", UI_SINGLE_UPLOAD_LIMIT),
     );
     let mut multipart = multer::Multipart::with_constraints(stream, boundary, constraints);
 

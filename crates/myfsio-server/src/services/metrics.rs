@@ -784,7 +784,7 @@ impl MetricsService {
             let inner = self.inner.lock();
             match hours {
                 Some(h) => {
-                    let cutoff = now_secs() - (h * 3600) as f64;
+                    let cutoff = now_secs() - (self.clamp_hours(h) * 3600) as f64;
                     inner
                         .snapshots
                         .iter()
@@ -835,7 +835,12 @@ impl MetricsService {
         hours: Option<u64>,
     ) -> Value {
         let limit = limit.clamp(1, RECENT_ERRORS_CAPACITY);
-        let cutoff = hours.map(|h| Utc::now() - chrono::Duration::hours(h as i64));
+        let cutoff = hours.map(|h| {
+            let span = chrono::Duration::hours(self.clamp_hours(h) as i64);
+            Utc::now()
+                .checked_sub_signed(span)
+                .unwrap_or(DateTime::<Utc>::MIN_UTC)
+        });
         let inner = self.inner.lock();
         let mut total_buffered = 0usize;
         let mut items: Vec<&RecentError> = Vec::new();
@@ -1128,6 +1133,16 @@ mod tests {
         assert!(buckets.contains_key(OTHER_BUCKET));
         assert_eq!(buckets[OTHER_BUCKET]["AccessDenied"], 2);
         assert!(!buckets.contains_key("bucket-50"));
+    }
+
+    #[test]
+    fn huge_hours_do_not_panic() {
+        let tmp = tempdir().unwrap();
+        let metrics = service(tmp.path());
+        record_api_error(&metrics, "AccessDenied", "bucket-a", 1);
+        metrics.get_history(Some(u64::MAX), MetricsScope::All);
+        metrics.recent_errors(10, None, None, MetricsScope::All, Some(u64::MAX));
+        metrics.error_summary(u64::MAX, MetricsScope::All);
     }
 
     #[test]
