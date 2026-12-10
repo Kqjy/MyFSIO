@@ -233,24 +233,190 @@ pub struct ParquetSource {
 
 impl ParquetSource {
     pub fn new(file: std::fs::File) -> Result<ParquetSource, String> {
+        Self::with_row_group_limit(file, PARQUET_MAX_ROW_GROUP_BYTES)
+    }
+
+    pub(crate) fn with_row_group_limit(
+        file: std::fs::File,
+        limit: i64,
+    ) -> Result<ParquetSource, String> {
+        use parquet::file::properties::ReaderProperties;
         use parquet::file::reader::{FileReader, SerializedFileReader};
-        let reader = SerializedFileReader::new(file)
+        use parquet::file::serialized_reader::ReadOptionsBuilder;
+        let options = ReadOptionsBuilder::new()
+            .with_reader_properties(
+                ReaderProperties::builder()
+                    .set_read_bloom_filter(false)
+                    .build(),
+            )
+            .build();
+        let reader = SerializedFileReader::new_with_options(file, options)
             .map_err(|e| format!("Failed reading Parquet file: {}", e))?;
         for row_group in reader.metadata().row_groups() {
-            let column_bytes: i64 = row_group
-                .columns()
-                .iter()
-                .map(|c| c.uncompressed_size().max(0))
-                .fold(0i64, i64::saturating_add);
-            if row_group.total_byte_size().max(column_bytes) > PARQUET_MAX_ROW_GROUP_BYTES {
-                return Err(format!(
-                    "Parquet row group exceeds {} uncompressed bytes",
-                    PARQUET_MAX_ROW_GROUP_BYTES
+            let mut column_bytes = 0i64;
+            for column in row_group.columns() {
+                if column.uncompressed_size() < 0 || column.compressed_size() < 0 {
+                    return Err("Parquet column chunk has an invalid size".to_string());
+                }
+                column_bytes = column_bytes.saturating_add(column.uncompressed_size());
+            }
+            if row_group.total_byte_size() < 0 {
+                return Err("Parquet row group has an invalid size".to_string());
+            }
+            if row_group.total_byte_size().max(column_bytes) > limit {
+                return Err(parquet_limit_message(limit));
+            }
+        }
+        let capped = CappedFileReader {
+            inner: reader,
+            limit: limit as u64,
+        };
+        let iter = parquet::record::reader::RowIter::from_file_into(Box::new(capped));
+        Ok(ParquetSource { iter })
+    }
+}
+
+fn parquet_limit_message(limit: i64) -> String {
+    format!("Parquet row group exceeds {} uncompressed bytes", limit)
+}
+
+struct CappedFileReader<R: parquet::file::reader::FileReader> {
+    inner: R,
+    limit: u64,
+}
+
+impl<R: parquet::file::reader::FileReader> parquet::file::reader::FileReader
+    for CappedFileReader<R>
+{
+    fn metadata(&self) -> &parquet::file::metadata::ParquetMetaData {
+        self.inner.metadata()
+    }
+
+    fn num_row_groups(&self) -> usize {
+        self.inner.num_row_groups()
+    }
+
+    fn get_row_group(
+        &self,
+        i: usize,
+    ) -> parquet::errors::Result<Box<dyn parquet::file::reader::RowGroupReader + '_>> {
+        Ok(Box::new(CappedRowGroupReader {
+            inner: self.inner.get_row_group(i)?,
+            used: Arc::new(AtomicU64::new(0)),
+            limit: self.limit,
+        }))
+    }
+
+    fn get_row_iter(
+        &self,
+        projection: Option<parquet::schema::types::Type>,
+    ) -> parquet::errors::Result<parquet::record::reader::RowIter<'_>> {
+        parquet::record::reader::RowIter::from_file(projection, self)
+    }
+}
+
+struct CappedRowGroupReader<'a> {
+    inner: Box<dyn parquet::file::reader::RowGroupReader + 'a>,
+    used: Arc<AtomicU64>,
+    limit: u64,
+}
+
+impl parquet::file::reader::RowGroupReader for CappedRowGroupReader<'_> {
+    fn metadata(&self) -> &parquet::file::metadata::RowGroupMetaData {
+        self.inner.metadata()
+    }
+
+    fn num_columns(&self) -> usize {
+        self.inner.num_columns()
+    }
+
+    fn get_column_page_reader(
+        &self,
+        i: usize,
+    ) -> parquet::errors::Result<Box<dyn parquet::column::page::PageReader>> {
+        Ok(Box::new(CappedPageReader {
+            inner: self.inner.get_column_page_reader(i)?,
+            used: Arc::clone(&self.used),
+            limit: self.limit,
+        }))
+    }
+
+    fn get_column_bloom_filter(&self, _i: usize) -> Option<&parquet::bloom_filter::Sbbf> {
+        None
+    }
+
+    fn get_row_iter(
+        &self,
+        projection: Option<parquet::schema::types::Type>,
+    ) -> parquet::errors::Result<parquet::record::reader::RowIter<'_>> {
+        parquet::record::reader::RowIter::from_row_group(projection, self)
+    }
+}
+
+struct CappedPageReader {
+    inner: Box<dyn parquet::column::page::PageReader>,
+    used: Arc<AtomicU64>,
+    limit: u64,
+}
+
+impl CappedPageReader {
+    fn account(
+        &self,
+        page: Option<parquet::column::page::Page>,
+    ) -> parquet::errors::Result<Option<parquet::column::page::Page>> {
+        if let Some(page) = &page {
+            let size = page.buffer().len() as u64;
+            let total = self
+                .used
+                .fetch_add(size, Ordering::Relaxed)
+                .saturating_add(size);
+            if total > self.limit {
+                return Err(parquet::errors::ParquetError::General(
+                    parquet_limit_message(self.limit as i64),
                 ));
             }
         }
-        let iter = parquet::record::reader::RowIter::from_file_into(Box::new(reader));
-        Ok(ParquetSource { iter })
+        Ok(page)
+    }
+}
+
+impl Iterator for CappedPageReader {
+    type Item = parquet::errors::Result<parquet::column::page::Page>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        parquet::column::page::PageReader::get_next_page(self).transpose()
+    }
+}
+
+impl parquet::column::page::PageReader for CappedPageReader {
+    fn get_next_page(&mut self) -> parquet::errors::Result<Option<parquet::column::page::Page>> {
+        let page = self.inner.get_next_page()?;
+        self.account(page)
+    }
+
+    fn peek_next_page(
+        &mut self,
+    ) -> parquet::errors::Result<Option<parquet::column::page::PageMetadata>> {
+        self.inner.peek_next_page()
+    }
+
+    fn skip_next_page(&mut self) -> parquet::errors::Result<()> {
+        self.inner.skip_next_page()
+    }
+
+    fn supports_deferred_dictionary(&self) -> bool {
+        self.inner.supports_deferred_dictionary()
+    }
+
+    fn take_deferred_dictionary(
+        &mut self,
+    ) -> parquet::errors::Result<Option<parquet::column::page::Page>> {
+        let page = self.inner.take_deferred_dictionary()?;
+        self.account(page)
+    }
+
+    fn at_record_boundary(&mut self) -> parquet::errors::Result<bool> {
+        self.inner.at_record_boundary()
     }
 }
 
@@ -264,5 +430,81 @@ impl RecordSource for ParquetSource {
                 Ok(Some(JsonSource::to_record(json)))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::reader::SerializedFileReader;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    use std::io::Write;
+
+    fn write_parquet(rows: usize, value_len: usize) -> tempfile::NamedTempFile {
+        let schema =
+            Arc::new(parse_message_type("message rows { required binary v (UTF8); }").unwrap());
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        {
+            let file = tmp.as_file_mut().try_clone().unwrap();
+            let mut writer = SerializedFileWriter::new(
+                file,
+                schema,
+                Arc::new(WriterProperties::builder().build()),
+            )
+            .unwrap();
+            let mut rg = writer.next_row_group().unwrap();
+            let mut col = rg.next_column().unwrap().unwrap();
+            let values: Vec<ByteArray> = (0..rows)
+                .map(|i| ByteArray::from(format!("{:0width$}", i, width = value_len).as_str()))
+                .collect();
+            col.typed::<ByteArrayType>()
+                .write_batch(&values, None, None)
+                .unwrap();
+            col.close().unwrap();
+            rg.close().unwrap();
+            writer.close().unwrap();
+        }
+        tmp.flush().unwrap();
+        tmp
+    }
+
+    fn drain(source: &mut ParquetSource) -> Result<usize, String> {
+        let mut count = 0;
+        while source.next_record()?.is_some() {
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    #[test]
+    fn parquet_footer_size_over_limit_is_rejected() {
+        let tmp = write_parquet(100, 64);
+        let file = std::fs::File::open(tmp.path()).unwrap();
+        let err = ParquetSource::with_row_group_limit(file, 1024)
+            .err()
+            .expect("row group over limit should be rejected");
+        assert!(err.contains("uncompressed bytes"), "{}", err);
+        let file = std::fs::File::open(tmp.path()).unwrap();
+        let mut source = ParquetSource::with_row_group_limit(file, 1 << 20).unwrap();
+        assert_eq!(drain(&mut source).unwrap(), 100);
+    }
+
+    #[test]
+    fn parquet_decompressed_pages_over_limit_are_rejected() {
+        let tmp = write_parquet(100, 64);
+        let file = std::fs::File::open(tmp.path()).unwrap();
+        let reader = SerializedFileReader::new(file).unwrap();
+        let capped = CappedFileReader {
+            inner: reader,
+            limit: 1024,
+        };
+        let mut source = ParquetSource {
+            iter: parquet::record::reader::RowIter::from_file_into(Box::new(capped)),
+        };
+        let err = drain(&mut source).unwrap_err();
+        assert!(err.contains("uncompressed bytes"), "{}", err);
     }
 }
