@@ -795,6 +795,7 @@ impl FsStorageBackend {
             }
         }
 
+        prune_unheld_locks(&self.shallow_rebuild_locks, LOCK_MAP_PRUNE_THRESHOLD);
         let lock = self
             .shallow_rebuild_locks
             .entry(cache_key.clone())
@@ -810,6 +811,14 @@ impl FsStorageBackend {
         }
 
         let built = self.build_shallow_sync(bucket_name, rel_dir, delimiter)?;
+        if self.shallow_cache.len() >= SHALLOW_CACHE_MAX_ENTRIES {
+            let ttl = self.list_cache_ttl;
+            self.shallow_cache
+                .retain(|_, (_, cached_at)| cached_at.elapsed() < ttl);
+            if self.shallow_cache.len() >= SHALLOW_CACHE_MAX_ENTRIES {
+                self.shallow_cache.clear();
+            }
+        }
         self.shallow_cache
             .insert(cache_key, (built.clone(), Instant::now()));
         Ok(built)
@@ -837,8 +846,9 @@ impl FsStorageBackend {
             }
         };
 
+        let target_dir = self.bucket_path(bucket_name).join(&rel_dir);
         if !rel_dir.as_os_str().is_empty()
-            && !self.verify_disk_casing(&self.bucket_path(bucket_name).join(&rel_dir))?
+            && (!target_dir.is_dir() || !self.verify_disk_casing(&target_dir)?)
         {
             return Ok(ShallowListResult {
                 objects: Vec::new(),

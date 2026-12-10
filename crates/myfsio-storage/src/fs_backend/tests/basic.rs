@@ -1088,3 +1088,47 @@ async fn test_bucket_stats() {
     assert_eq!(stats.objects, 1);
     assert_eq!(stats.bytes, 5);
 }
+
+#[tokio::test]
+async fn shallow_listing_of_missing_prefixes_does_not_grow_caches() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("test-bucket").await.unwrap();
+    for i in 0..50 {
+        let params = myfsio_common::types::ShallowListParams {
+            prefix: format!("missing-{}/", i),
+            delimiter: "/".to_string(),
+            max_keys: 100,
+            continuation_token: None,
+        };
+        let result = backend
+            .list_objects_shallow("test-bucket", &params)
+            .await
+            .unwrap();
+        assert!(result.objects.is_empty());
+    }
+    assert!(backend.shallow_cache.is_empty());
+    assert!(backend.shallow_rebuild_locks.is_empty());
+}
+
+#[test]
+fn unheld_locks_are_pruned_past_the_threshold() {
+    let locks: DashMap<String, Arc<Mutex<()>>> = DashMap::new();
+    let held = Arc::new(Mutex::new(()));
+    locks.insert("held".to_string(), held.clone());
+    for i in 0..LOCK_MAP_PRUNE_THRESHOLD {
+        locks.insert(format!("k{}", i), Arc::new(Mutex::new(())));
+    }
+    prune_unheld_locks(&locks, LOCK_MAP_PRUNE_THRESHOLD);
+    assert_eq!(locks.len(), 1);
+    assert!(Arc::ptr_eq(&locks.get("held").unwrap(), &held));
+}
+
+#[test]
+fn meta_index_locks_stay_bounded() {
+    let (_dir, backend) = create_test_backend();
+    for i in 0..(LOCK_MAP_PRUNE_THRESHOLD * 2) {
+        let lock = backend.get_meta_index_lock(&format!("/idx/{}", i));
+        drop(lock.lock());
+    }
+    assert!(backend.meta_index_locks.len() <= LOCK_MAP_PRUNE_THRESHOLD);
+}

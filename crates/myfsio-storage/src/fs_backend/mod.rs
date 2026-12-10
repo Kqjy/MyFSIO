@@ -43,6 +43,18 @@ use listing_compactor::ListingCompactor;
 use multipart::MultipartManifest;
 pub use multipart::PreparedMultipartUpload;
 
+const LOCK_MAP_PRUNE_THRESHOLD: usize = 4096;
+const SHALLOW_CACHE_MAX_ENTRIES: usize = 4096;
+
+fn prune_unheld_locks<K>(locks: &DashMap<K, Arc<Mutex<()>>>, threshold: usize)
+where
+    K: Eq + std::hash::Hash,
+{
+    if locks.len() >= threshold {
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+}
+
 const EMPTY_SEGMENT_SENTINEL: &str = ".__myfsio_empty__";
 
 pub const META_KEY_CORRUPTED: &str = "__corrupted__";
@@ -741,6 +753,7 @@ impl FsStorageBackend {
     }
 
     fn get_meta_index_lock(&self, index_path: &str) -> Arc<Mutex<()>> {
+        prune_unheld_locks(&self.meta_index_locks, LOCK_MAP_PRUNE_THRESHOLD);
         self.meta_index_locks
             .entry(index_path.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
