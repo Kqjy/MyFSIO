@@ -108,17 +108,34 @@ impl AuditLog {
     }
 
     fn writable_path(&self, date: &str, incoming: u64) -> (PathBuf, bool) {
-        let mut seq: u32 = 0;
-        loop {
-            let path = self.base_dir.join(audit_file_name(date, seq));
-            match std::fs::metadata(&path) {
-                Ok(meta) if meta.len() + incoming > MAX_FILE_BYTES && seq < u32::MAX => {
-                    seq += 1;
-                }
-                Ok(_) => return (path, false),
-                Err(_) => return (path, true),
+        let Some(max_seq) = self.max_seq_for_date(date) else {
+            return (self.base_dir.join(audit_file_name(date, 0)), true);
+        };
+        let path = self.base_dir.join(audit_file_name(date, max_seq));
+        match std::fs::metadata(&path) {
+            Ok(meta)
+                if meta.len() == 0 || meta.len().saturating_add(incoming) <= MAX_FILE_BYTES =>
+            {
+                (path, false)
             }
+            Ok(_) if max_seq < u32::MAX => {
+                (self.base_dir.join(audit_file_name(date, max_seq + 1)), true)
+            }
+            Ok(_) => (path, false),
+            Err(_) => (path, true),
         }
+    }
+
+    fn max_seq_for_date(&self, date: &str) -> Option<u32> {
+        std::fs::read_dir(&self.base_dir)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name();
+                let (file_date, seq) = parse_audit_file_name(name.to_str()?)?;
+                (file_date == date).then_some(seq)
+            })
+            .max()
     }
 
     fn sorted_files(&self) -> Vec<PathBuf> {
@@ -285,5 +302,32 @@ mod tests {
         assert_eq!(log.sorted_files().len(), MAX_FILES);
         assert!(!log.base_dir.join("20000000.jsonl").exists());
         assert_eq!(log.read_recent(1)[0]["action"], "late");
+    }
+
+    #[test]
+    fn keeps_advancing_sequence_after_first_file_of_day_is_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path(), true);
+        std::fs::create_dir_all(&log.base_dir).unwrap();
+        let date = Utc::now().format("%Y%m%d").to_string();
+        for seq in 1..=MAX_FILES as u32 {
+            std::fs::File::create(log.base_dir.join(audit_file_name(&date, seq)))
+                .unwrap()
+                .set_len(MAX_FILE_BYTES)
+                .unwrap();
+        }
+        log.record(entry("first"));
+        let next = log
+            .base_dir
+            .join(audit_file_name(&date, MAX_FILES as u32 + 1));
+        assert!(next.exists());
+        assert!(!log.base_dir.join(audit_file_name(&date, 0)).exists());
+        assert!(!log.base_dir.join(audit_file_name(&date, 1)).exists());
+        assert_eq!(log.sorted_files().len(), MAX_FILES);
+        log.record(entry("second"));
+        assert!(next.exists());
+        let recent = log.read_recent(2);
+        assert_eq!(recent[0]["action"], "second");
+        assert_eq!(recent[1]["action"], "first");
     }
 }
