@@ -243,7 +243,10 @@ impl FsStorageBackend {
                 }
                 match (&existing, existing_commit_ns) {
                     (None, _) => true,
-                    (Some(_), Some(previous_ns)) => previous_ns != staged_ns,
+                    (Some(existing_entry), Some(previous_ns)) => {
+                        previous_ns != staged_ns
+                            || existing_entry.get("metadata") == entry.get("metadata")
+                    }
                     (Some(_), None) => false,
                 }
             }
@@ -414,6 +417,7 @@ impl FsStorageBackend {
         if versioning_status.is_active() {
             self.clear_delete_marker_sync(&bucket, &key);
         }
+        self.mark_listing_index_dirty_sync(&bucket, &"an interrupted commit was recovered");
         Ok(StagedCommitOutcome::Published { bucket, key, etag })
     }
 

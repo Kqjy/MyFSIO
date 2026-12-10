@@ -619,3 +619,47 @@ async fn promoting_an_archived_child_converts_a_file_parent() {
         b"child"
     );
 }
+
+#[tokio::test]
+async fn recovery_replayed_after_a_second_crash_does_not_poison_opaque_etags() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("rec-replay").await.unwrap();
+    put_listing_object(&backend, "rec-replay", "sse.bin", b"ciphertext").await;
+
+    let (len, ns, mtime) = live_ns(&backend, "rec-replay", "sse.bin");
+    alter_recorded_commit_ns(&backend, "rec-replay", "sse.bin", Some(ns - 777));
+    let staged = write_crafted_stage(
+        &backend,
+        "sse-replay",
+        "rec-replay",
+        "sse.bin",
+        "0000000000000000000000000000cafe-2",
+        len,
+        &mtime,
+        &[
+            ("x-amz-server-side-encryption", "AES256"),
+            (META_KEY_COMMIT_MTIME_NS, &ns.to_string()),
+        ],
+    );
+
+    let first = backend.recover_staged_commits_sync().unwrap();
+    assert_eq!(first.published.len(), 1);
+    assert!(staged.exists());
+
+    let second = backend.recover_staged_commits_sync().unwrap();
+    assert_eq!(
+        second.published.len(),
+        1,
+        "a staged commit whose sidecar was already published must be republished, not poisoned"
+    );
+    assert_eq!(second.poisoned, 0);
+    let after = backend.read_metadata_sync("rec-replay", "sse.bin");
+    assert!(!after.contains_key(META_KEY_CORRUPTED));
+    assert_eq!(
+        after.get("__etag__").map(String::as_str),
+        Some("0000000000000000000000000000cafe-2")
+    );
+    backend
+        .finish_recovered_commit_sync(&second.published[0].staged_path)
+        .unwrap();
+}
