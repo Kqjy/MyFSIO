@@ -2824,468 +2824,476 @@
     }
   });
 
-  const replicationStatsContainer = document.getElementById('replication-stats-cards');
-  if (replicationStatsContainer) {
-    const statusEndpoint = replicationStatsContainer.dataset.statusEndpoint;
-    const syncedEl = replicationStatsContainer.querySelector('[data-stat="synced"]');
-    const pendingEl = replicationStatsContainer.querySelector('[data-stat="pending"]');
-    const orphanedEl = replicationStatsContainer.querySelector('[data-stat="orphaned"]');
-    const bytesEl = replicationStatsContainer.querySelector('[data-stat="bytes"]');
-    const lastSyncEl = document.getElementById('replication-last-sync');
-    const lastSyncTimeEl = document.querySelector('[data-stat="last-sync-time"]');
-    const lastSyncKeyEl = document.querySelector('[data-stat="last-sync-key"]');
-    const endpointWarning = document.getElementById('replication-endpoint-warning');
-    const endpointErrorEl = document.getElementById('replication-endpoint-error');
-    const statusAlert = document.getElementById('replication-status-alert');
-    const statusBadge = document.getElementById('replication-status-badge');
-    const statusText = document.getElementById('replication-status-text');
-    const pauseForm = document.getElementById('pause-replication-form');
+  let replicationMonitorController = null;
+  function initReplicationMonitoring() {
+    replicationMonitorController?.abort();
+    window.pollingManager?.stop('replication');
+    replicationMonitorController = new AbortController();
+    const listenerOptions = { signal: replicationMonitorController.signal };
+    const replicationStatsContainer = document.getElementById('replication-stats-cards');
+    if (replicationStatsContainer) {
+      const statusEndpoint = replicationStatsContainer.dataset.statusEndpoint;
+      const syncedEl = replicationStatsContainer.querySelector('[data-stat="synced"]');
+      const pendingEl = replicationStatsContainer.querySelector('[data-stat="pending"]');
+      const orphanedEl = replicationStatsContainer.querySelector('[data-stat="orphaned"]');
+      const bytesEl = replicationStatsContainer.querySelector('[data-stat="bytes"]');
+      const lastSyncEl = document.getElementById('replication-last-sync');
+      const lastSyncTimeEl = document.querySelector('[data-stat="last-sync-time"]');
+      const lastSyncKeyEl = document.querySelector('[data-stat="last-sync-key"]');
+      const endpointWarning = document.getElementById('replication-endpoint-warning');
+      const endpointErrorEl = document.getElementById('replication-endpoint-error');
+      const statusAlert = document.getElementById('replication-status-alert');
+      const statusBadge = document.getElementById('replication-status-badge');
+      const statusText = document.getElementById('replication-status-text');
+      const pauseForm = document.getElementById('pause-replication-form');
 
-    const REPLICATION_POLL_ACTIVE_MS = 2000;
-    const REPLICATION_POLL_IDLE_MS = 30000;
-    let replicationPollMode = 'idle';
-    let optimisticRunActive = false;
+      const REPLICATION_POLL_ACTIVE_MS = 2000;
+      const REPLICATION_POLL_IDLE_MS = 30000;
+      let replicationPollMode = 'idle';
+      let optimisticRunActive = false;
 
-    const ensurePollMode = (mode) => {
-      if (!window.pollingManager) return;
-      if (replicationPollMode === mode) return;
-      replicationPollMode = mode;
-      const interval = mode === 'active' ? REPLICATION_POLL_ACTIVE_MS : REPLICATION_POLL_IDLE_MS;
-      window.pollingManager.start('replication', loadReplicationStats, interval);
-    };
+      const ensurePollMode = (mode) => {
+        if (!window.pollingManager) return;
+        if (replicationPollMode === mode) return;
+        replicationPollMode = mode;
+        const interval = mode === 'active' ? REPLICATION_POLL_ACTIVE_MS : REPLICATION_POLL_IDLE_MS;
+        window.pollingManager.start('replication', loadReplicationStats, interval);
+      };
 
-    const formatElapsed = (seconds) => {
-      if (seconds == null || isNaN(seconds) || seconds < 0) return '';
-      seconds = Math.floor(seconds);
-      if (seconds < 60) return `${seconds}s`;
-      const m = Math.floor(seconds / 60);
-      const s = seconds % 60;
-      if (m < 60) return `${m}m ${s}s`;
-      const h = Math.floor(m / 60);
-      return `${h}h ${m % 60}m`;
-    };
+      const formatElapsed = (seconds) => {
+        if (seconds == null || isNaN(seconds) || seconds < 0) return '';
+        seconds = Math.floor(seconds);
+        if (seconds < 60) return `${seconds}s`;
+        const m = Math.floor(seconds / 60);
+        const s = seconds % 60;
+        if (m < 60) return `${m}m ${s}s`;
+        const h = Math.floor(m / 60);
+        return `${h}h ${m % 60}m`;
+      };
 
-    const renderCurrentRun = (run) => {
-      const card = document.getElementById('replication-current-run-card');
-      if (!card) return;
-      if (!run) {
-        if (!optimisticRunActive) {
+      const renderCurrentRun = (run) => {
+        const card = document.getElementById('replication-current-run-card');
+        if (!card) return;
+        if (!run) {
+          if (!optimisticRunActive) {
+            card.classList.add('is-hidden');
+          }
+          return;
+        }
+        optimisticRunActive = false;
+        card.classList.remove('is-hidden');
+
+        const titleEl = document.getElementById('current-run-title');
+        const kindEl = document.getElementById('current-run-kind');
+        const elapsedEl = document.getElementById('current-run-elapsed');
+        const summaryEl = document.getElementById('current-run-summary');
+        const progressEl = document.getElementById('current-run-progress');
+        const inFlightEl = document.getElementById('current-run-in-flight');
+        const failedEl = document.getElementById('current-run-failed');
+        const lastObjEl = document.getElementById('current-run-last-object');
+
+        if (kindEl) {
+          kindEl.textContent = run.kind === 'retry_all' ? 'Retrying failures' : 'Resuming all objects';
+        }
+        if (titleEl) {
+          titleEl.textContent = 'Replication run in progress';
+        }
+        if (elapsedEl && run.started_at) {
+          const elapsed = (Date.now() / 1000) - run.started_at;
+          elapsedEl.textContent = formatElapsed(elapsed);
+        }
+        const total = run.total_queued || 0;
+        const completed = run.completed || 0;
+        const failed = run.failed || 0;
+        const inFlight = run.in_flight || 0;
+        if (inFlightEl) inFlightEl.textContent = inFlight;
+        if (failedEl) failedEl.textContent = failed;
+        if (lastObjEl) {
+          lastObjEl.textContent = run.last_object || '';
+          lastObjEl.title = run.last_object || '';
+        }
+        if (summaryEl) {
+          if (!run.enumeration_done) {
+            summaryEl.textContent = `Enumerating objects... ${total.toLocaleString()} queued so far`;
+          } else {
+            const processed = completed + failed;
+            summaryEl.textContent = `${processed.toLocaleString()} of ${total.toLocaleString()} processed (${completed.toLocaleString()} succeeded, ${failed.toLocaleString()} failed)`;
+          }
+        }
+        if (progressEl) {
+          let pct = 0;
+          if (run.enumeration_done && total > 0) {
+            pct = Math.min(100, Math.round(((completed + failed) / total) * 100));
+            progressEl.classList.remove('is-running');
+          } else {
+            progressEl.classList.add('is-running');
+            pct = total > 0 ? Math.min(95, Math.round(((completed + failed) / total) * 100)) : 0;
+          }
+          progressEl.style.width = `${pct}%`;
+          progressEl.setAttribute('aria-valuenow', pct);
+        }
+      };
+
+      const renderLastRun = (lastRun, currentRun) => {
+        const card = document.getElementById('replication-last-run-card');
+        const summaryEl = document.getElementById('last-run-summary');
+        if (!card || !summaryEl) return;
+        if (currentRun || !lastRun) {
           card.classList.add('is-hidden');
+          return;
         }
-        return;
-      }
-      optimisticRunActive = false;
-      card.classList.remove('is-hidden');
+        const total = lastRun.total_queued || 0;
+        const completed = lastRun.completed || 0;
+        const failed = lastRun.failed || 0;
+        const elapsed = lastRun.finished_at && lastRun.started_at
+          ? formatElapsed(lastRun.finished_at - lastRun.started_at)
+          : '';
+        const kind = lastRun.kind === 'retry_all' ? 'Retry-all' : 'Resume-all';
+        summaryEl.textContent = `${kind} — ${completed.toLocaleString()}/${total.toLocaleString()} synced, ${failed.toLocaleString()} failed${elapsed ? ` in ${elapsed}` : ''}`;
+        card.classList.remove('is-hidden');
+      };
 
-      const titleEl = document.getElementById('current-run-title');
-      const kindEl = document.getElementById('current-run-kind');
-      const elapsedEl = document.getElementById('current-run-elapsed');
-      const summaryEl = document.getElementById('current-run-summary');
-      const progressEl = document.getElementById('current-run-progress');
-      const inFlightEl = document.getElementById('current-run-in-flight');
-      const failedEl = document.getElementById('current-run-failed');
-      const lastObjEl = document.getElementById('current-run-last-object');
-
-      if (kindEl) {
-        kindEl.textContent = run.kind === 'retry_all' ? 'Retrying failures' : 'Resuming all objects';
-      }
-      if (titleEl) {
-        titleEl.textContent = 'Replication run in progress';
-      }
-      if (elapsedEl && run.started_at) {
-        const elapsed = (Date.now() / 1000) - run.started_at;
-        elapsedEl.textContent = formatElapsed(elapsed);
-      }
-      const total = run.total_queued || 0;
-      const completed = run.completed || 0;
-      const failed = run.failed || 0;
-      const inFlight = run.in_flight || 0;
-      if (inFlightEl) inFlightEl.textContent = inFlight;
-      if (failedEl) failedEl.textContent = failed;
-      if (lastObjEl) {
-        lastObjEl.textContent = run.last_object || '';
-        lastObjEl.title = run.last_object || '';
-      }
-      if (summaryEl) {
-        if (!run.enumeration_done) {
-          summaryEl.textContent = `Enumerating objects... ${total.toLocaleString()} queued so far`;
-        } else {
-          const processed = completed + failed;
-          summaryEl.textContent = `${processed.toLocaleString()} of ${total.toLocaleString()} processed (${completed.toLocaleString()} succeeded, ${failed.toLocaleString()} failed)`;
+      const renderAmbientStrip = (data) => {
+        const strip = document.getElementById('replication-ambient-strip');
+        if (!strip) return;
+        const live = data.live || {};
+        const healer = data.healer || {};
+        const showAny = (live.in_flight || 0) > 0
+          || (live.replicated_total || 0) > 0
+          || (live.failed_total || 0) > 0
+          || healer.running
+          || healer.last_pass_at;
+        if (!showAny) {
+          strip.classList.add('is-hidden');
+          return;
         }
-      }
-      if (progressEl) {
-        let pct = 0;
-        if (run.enumeration_done && total > 0) {
-          pct = Math.min(100, Math.round(((completed + failed) / total) * 100));
-          progressEl.classList.remove('is-running');
-        } else {
-          progressEl.classList.add('is-running');
-          pct = total > 0 ? Math.min(95, Math.round(((completed + failed) / total) * 100)) : 0;
+        strip.classList.remove('is-hidden');
+        const liveInFlightEl = document.getElementById('live-in-flight');
+        const liveReplicatedEl = document.getElementById('live-replicated');
+        const liveFailedEl = document.getElementById('live-failed');
+        const healerStatusEl = document.getElementById('healer-status');
+        if (liveInFlightEl) liveInFlightEl.textContent = (live.in_flight || 0).toLocaleString();
+        if (liveReplicatedEl) liveReplicatedEl.textContent = (live.replicated_total || 0).toLocaleString();
+        if (liveFailedEl) liveFailedEl.textContent = (live.failed_total || 0).toLocaleString();
+        if (healerStatusEl) {
+          if (healer.running) {
+            healerStatusEl.textContent = 'running...';
+          } else if (healer.last_pass_at) {
+            const ago = Math.max(0, Math.floor((Date.now() / 1000) - healer.last_pass_at));
+            healerStatusEl.textContent = `idle (last pass ${healer.last_pass_healed || 0} healed, ${formatElapsed(ago)} ago)`;
+          } else {
+            healerStatusEl.textContent = 'idle';
+          }
         }
-        progressEl.style.width = `${pct}%`;
-        progressEl.setAttribute('aria-valuenow', pct);
-      }
-    };
+      };
 
-    const renderLastRun = (lastRun, currentRun) => {
-      const card = document.getElementById('replication-last-run-card');
-      const summaryEl = document.getElementById('last-run-summary');
-      if (!card || !summaryEl) return;
-      if (currentRun || !lastRun) {
-        card.classList.add('is-hidden');
-        return;
-      }
-      const total = lastRun.total_queued || 0;
-      const completed = lastRun.completed || 0;
-      const failed = lastRun.failed || 0;
-      const elapsed = lastRun.finished_at && lastRun.started_at
-        ? formatElapsed(lastRun.finished_at - lastRun.started_at)
-        : '';
-      const kind = lastRun.kind === 'retry_all' ? 'Retry-all' : 'Resume-all';
-      summaryEl.textContent = `${kind} — ${completed.toLocaleString()}/${total.toLocaleString()} synced, ${failed.toLocaleString()} failed${elapsed ? ` in ${elapsed}` : ''}`;
-      card.classList.remove('is-hidden');
-    };
+      const loadReplicationStats = async () => {
+        try {
+          const resp = await fetch(statusEndpoint);
+          if (!resp.ok) throw new Error('Failed to fetch stats');
+          const data = await resp.json();
 
-    const renderAmbientStrip = (data) => {
-      const strip = document.getElementById('replication-ambient-strip');
-      if (!strip) return;
-      const live = data.live || {};
-      const healer = data.healer || {};
-      const showAny = (live.in_flight || 0) > 0
-        || (live.replicated_total || 0) > 0
-        || (live.failed_total || 0) > 0
-        || healer.running
-        || healer.last_pass_at;
-      if (!showAny) {
-        strip.classList.add('is-hidden');
-        return;
-      }
-      strip.classList.remove('is-hidden');
-      const liveInFlightEl = document.getElementById('live-in-flight');
-      const liveReplicatedEl = document.getElementById('live-replicated');
-      const liveFailedEl = document.getElementById('live-failed');
-      const healerStatusEl = document.getElementById('healer-status');
-      if (liveInFlightEl) liveInFlightEl.textContent = (live.in_flight || 0).toLocaleString();
-      if (liveReplicatedEl) liveReplicatedEl.textContent = (live.replicated_total || 0).toLocaleString();
-      if (liveFailedEl) liveFailedEl.textContent = (live.failed_total || 0).toLocaleString();
-      if (healerStatusEl) {
-        if (healer.running) {
-          healerStatusEl.textContent = 'running...';
-        } else if (healer.last_pass_at) {
-          const ago = Math.max(0, Math.floor((Date.now() / 1000) - healer.last_pass_at));
-          healerStatusEl.textContent = `idle (last pass ${healer.last_pass_healed || 0} healed, ${formatElapsed(ago)} ago)`;
-        } else {
-          healerStatusEl.textContent = 'idle';
-        }
-      }
-    };
+          if (data.endpoint_healthy === false) {
+            if (endpointWarning) {
+              endpointWarning.classList.remove('is-hidden');
+              if (endpointErrorEl && data.endpoint_error) {
+                endpointErrorEl.textContent = data.endpoint_error + '. Replication is paused until the endpoint is available.';
+              }
+            }
+            if (statusAlert) statusAlert.classList.add('is-hidden');
 
-    const loadReplicationStats = async () => {
-      try {
-        const resp = await fetch(statusEndpoint);
-        if (!resp.ok) throw new Error('Failed to fetch stats');
-        const data = await resp.json();
+            if (statusBadge) {
+              statusBadge.className = 'ui-badge ui-badge-warn';
+              statusBadge.textContent = 'Paused (Endpoint Unavailable)';
+            }
 
-        if (data.endpoint_healthy === false) {
-          if (endpointWarning) {
-            endpointWarning.classList.remove('is-hidden');
-            if (endpointErrorEl && data.endpoint_error) {
-              endpointErrorEl.textContent = data.endpoint_error + '. Replication is paused until the endpoint is available.';
+            if (pauseForm) pauseForm.classList.add('is-hidden');
+          } else {
+            if (endpointWarning) endpointWarning.classList.add('is-hidden');
+            if (statusAlert) statusAlert.classList.remove('is-hidden');
+
+            if (statusBadge) {
+              statusBadge.className = 'ui-badge ui-badge-ok';
+              statusBadge.textContent = 'Enabled';
+            }
+
+            if (pauseForm) pauseForm.classList.remove('is-hidden');
+          }
+
+          if (syncedEl) syncedEl.textContent = data.objects_synced;
+          if (pendingEl) {
+            pendingEl.textContent = data.objects_pending;
+            pendingEl.classList.toggle('bs-stat-warn', data.objects_pending > 0);
+          }
+          if (orphanedEl) orphanedEl.textContent = data.objects_orphaned;
+          if (bytesEl) bytesEl.textContent = formatBytes(data.bytes_synced);
+
+          if (data.last_sync_at && lastSyncEl) {
+            lastSyncEl.classList.remove('is-hidden');
+            const date = new Date(data.last_sync_at * 1000);
+            if (lastSyncTimeEl) lastSyncTimeEl.textContent = date.toLocaleString();
+            if (lastSyncKeyEl && data.last_sync_key) {
+              lastSyncKeyEl.innerHTML = ' — <code class="ui-mono">' + escapeHtml(data.last_sync_key) + '</code>';
             }
           }
-          if (statusAlert) statusAlert.classList.add('is-hidden');
 
-          if (statusBadge) {
-            statusBadge.className = 'ui-badge ui-badge-warn';
-            statusBadge.textContent = 'Paused (Endpoint Unavailable)';
-          }
-
-          if (pauseForm) pauseForm.classList.add('is-hidden');
-        } else {
-          if (endpointWarning) endpointWarning.classList.add('is-hidden');
-          if (statusAlert) statusAlert.classList.remove('is-hidden');
-
-          if (statusBadge) {
-            statusBadge.className = 'ui-badge ui-badge-ok';
-            statusBadge.textContent = 'Enabled';
-          }
-
-          if (pauseForm) pauseForm.classList.remove('is-hidden');
+          renderCurrentRun(data.current_run);
+          renderLastRun(data.last_run, data.current_run);
+          renderAmbientStrip(data);
+          ensurePollMode(data.current_run ? 'active' : 'idle');
+        } catch (err) {
+          console.error('Failed to load replication stats:', err);
+          if (syncedEl) syncedEl.textContent = '—';
+          if (pendingEl) pendingEl.textContent = '—';
+          if (orphanedEl) orphanedEl.textContent = '—';
+          if (bytesEl) bytesEl.textContent = '—';
         }
+      };
 
-        if (syncedEl) syncedEl.textContent = data.objects_synced;
-        if (pendingEl) {
-          pendingEl.textContent = data.objects_pending;
-          pendingEl.classList.toggle('bs-stat-warn', data.objects_pending > 0);
+      const showOptimisticRun = (kind) => {
+        optimisticRunActive = true;
+        const card = document.getElementById('replication-current-run-card');
+        if (card) card.classList.remove('is-hidden');
+        const lastRunCard = document.getElementById('replication-last-run-card');
+        if (lastRunCard) lastRunCard.classList.add('is-hidden');
+        const titleEl = document.getElementById('current-run-title');
+        const kindEl = document.getElementById('current-run-kind');
+        const summaryEl = document.getElementById('current-run-summary');
+        const progressEl = document.getElementById('current-run-progress');
+        const inFlightEl = document.getElementById('current-run-in-flight');
+        const failedEl = document.getElementById('current-run-failed');
+        const lastObjEl = document.getElementById('current-run-last-object');
+        const elapsedEl = document.getElementById('current-run-elapsed');
+        if (titleEl) titleEl.textContent = 'Replication run starting';
+        if (kindEl) kindEl.textContent = kind === 'retry_all' ? 'Retrying failures' : 'Resuming all objects';
+        if (summaryEl) summaryEl.textContent = 'Starting...';
+        if (progressEl) {
+          progressEl.classList.add('is-running');
+          progressEl.style.width = '0%';
         }
-        if (orphanedEl) orphanedEl.textContent = data.objects_orphaned;
-        if (bytesEl) bytesEl.textContent = formatBytes(data.bytes_synced);
+        if (inFlightEl) inFlightEl.textContent = '0';
+        if (failedEl) failedEl.textContent = '0';
+        if (lastObjEl) { lastObjEl.textContent = ''; lastObjEl.title = ''; }
+        if (elapsedEl) elapsedEl.textContent = '';
+        ensurePollMode('active');
+      };
+      window.__myfsioShowOptimisticRun = showOptimisticRun;
 
-        if (data.last_sync_at && lastSyncEl) {
-          lastSyncEl.classList.remove('is-hidden');
-          const date = new Date(data.last_sync_at * 1000);
-          if (lastSyncTimeEl) lastSyncTimeEl.textContent = date.toLocaleString();
-          if (lastSyncKeyEl && data.last_sync_key) {
-            lastSyncKeyEl.innerHTML = ' — <code class="ui-mono">' + escapeHtml(data.last_sync_key) + '</code>';
-          }
-        }
-
-        renderCurrentRun(data.current_run);
-        renderLastRun(data.last_run, data.current_run);
-        renderAmbientStrip(data);
-        ensurePollMode(data.current_run ? 'active' : 'idle');
-      } catch (err) {
-        console.error('Failed to load replication stats:', err);
-        if (syncedEl) syncedEl.textContent = '—';
-        if (pendingEl) pendingEl.textContent = '—';
-        if (orphanedEl) orphanedEl.textContent = '—';
-        if (bytesEl) bytesEl.textContent = '—';
-      }
-    };
-
-    const showOptimisticRun = (kind) => {
-      optimisticRunActive = true;
-      const card = document.getElementById('replication-current-run-card');
-      if (card) card.classList.remove('is-hidden');
-      const lastRunCard = document.getElementById('replication-last-run-card');
-      if (lastRunCard) lastRunCard.classList.add('is-hidden');
-      const titleEl = document.getElementById('current-run-title');
-      const kindEl = document.getElementById('current-run-kind');
-      const summaryEl = document.getElementById('current-run-summary');
-      const progressEl = document.getElementById('current-run-progress');
-      const inFlightEl = document.getElementById('current-run-in-flight');
-      const failedEl = document.getElementById('current-run-failed');
-      const lastObjEl = document.getElementById('current-run-last-object');
-      const elapsedEl = document.getElementById('current-run-elapsed');
-      if (titleEl) titleEl.textContent = 'Replication run starting';
-      if (kindEl) kindEl.textContent = kind === 'retry_all' ? 'Retrying failures' : 'Resuming all objects';
-      if (summaryEl) summaryEl.textContent = 'Starting...';
-      if (progressEl) {
-        progressEl.classList.add('is-running');
-        progressEl.style.width = '0%';
-      }
-      if (inFlightEl) inFlightEl.textContent = '0';
-      if (failedEl) failedEl.textContent = '0';
-      if (lastObjEl) { lastObjEl.textContent = ''; lastObjEl.title = ''; }
-      if (elapsedEl) elapsedEl.textContent = '';
-      ensurePollMode('active');
-    };
-    window.__myfsioShowOptimisticRun = showOptimisticRun;
-
-    loadReplicationStats();
-
-    if (window.pollingManager) {
-      window.pollingManager.start('replication', loadReplicationStats, REPLICATION_POLL_IDLE_MS);
-    }
-
-    const refreshBtn = document.querySelector('[data-refresh-replication]');
-    refreshBtn?.addEventListener('click', () => {
-
-      if (syncedEl) syncedEl.innerHTML = '<span class="ui-spinner" role="status"></span>';
-      if (pendingEl) pendingEl.innerHTML = '<span class="ui-spinner" role="status"></span>';
-      if (orphanedEl) orphanedEl.innerHTML = '<span class="ui-spinner" role="status"></span>';
-      if (bytesEl) bytesEl.innerHTML = '<span class="ui-spinner" role="status"></span>';
       loadReplicationStats();
-      loadReplicationFailures();
-    });
 
-    const failuresCard = document.getElementById('replication-failures-card');
-    const failuresBody = document.getElementById('replication-failures-body');
-    const failureCountBadge = document.getElementById('replication-failure-count');
-    const retryAllBtn = document.getElementById('retry-all-failures-btn');
-    const clearFailuresBtn = document.getElementById('clear-failures-btn');
-    const showMoreFailuresBtn = document.getElementById('show-more-failures');
-    const failuresPagination = document.getElementById('replication-failures-pagination');
-    const failuresShownCount = document.getElementById('failures-shown-count');
-    const clearFailuresModal = document.getElementById('clearFailuresModal');
-    const confirmClearFailuresBtn = document.getElementById('confirmClearFailuresBtn');
-    const clearFailuresModalInstance = dialogHandle(clearFailuresModal);
+      if (window.pollingManager) {
+        window.pollingManager.start('replication', loadReplicationStats, REPLICATION_POLL_IDLE_MS);
+      }
 
-    let failuresExpanded = false;
-    let currentFailures = [];
+      const refreshBtn = document.querySelector('[data-refresh-replication]');
+      refreshBtn?.addEventListener('click', () => {
 
-    const loadReplicationFailures = async () => {
-      if (!failuresCard) return;
+        if (syncedEl) syncedEl.innerHTML = '<span class="ui-spinner" role="status"></span>';
+        if (pendingEl) pendingEl.innerHTML = '<span class="ui-spinner" role="status"></span>';
+        if (orphanedEl) orphanedEl.innerHTML = '<span class="ui-spinner" role="status"></span>';
+        if (bytesEl) bytesEl.innerHTML = '<span class="ui-spinner" role="status"></span>';
+        loadReplicationStats();
+        loadReplicationFailures();
+      }, listenerOptions);
 
-      const endpoint = failuresCard.dataset.failuresEndpoint;
-      const limit = failuresExpanded ? 50 : 5;
+      const failuresCard = document.getElementById('replication-failures-card');
+      const failuresBody = document.getElementById('replication-failures-body');
+      const failureCountBadge = document.getElementById('replication-failure-count');
+      const retryAllBtn = document.getElementById('retry-all-failures-btn');
+      const clearFailuresBtn = document.getElementById('clear-failures-btn');
+      const showMoreFailuresBtn = document.getElementById('show-more-failures');
+      const failuresPagination = document.getElementById('replication-failures-pagination');
+      const failuresShownCount = document.getElementById('failures-shown-count');
+      const clearFailuresModal = document.getElementById('clearFailuresModal');
+      const confirmClearFailuresBtn = document.getElementById('confirmClearFailuresBtn');
+      const clearFailuresModalInstance = dialogHandle(clearFailuresModal);
 
-      try {
-        const resp = await fetch(`${endpoint}?limit=${limit}`);
-        if (!resp.ok) throw new Error('Failed to fetch failures');
-        const data = await resp.json();
+      let failuresExpanded = false;
+      let currentFailures = [];
 
-        currentFailures = data.failures;
-        const total = data.total;
+      const loadReplicationFailures = async () => {
+        if (!failuresCard) return;
 
-        if (total > 0) {
-          failuresCard.classList.remove('is-hidden');
-          failureCountBadge.textContent = total;
-          renderFailures(currentFailures);
+        const endpoint = failuresCard.dataset.failuresEndpoint;
+        const limit = failuresExpanded ? 50 : 5;
 
-          if (total > 5 && !failuresExpanded) {
-            failuresPagination.classList.remove('is-hidden');
-            failuresShownCount.textContent = `Showing ${Math.min(5, total)} of ${total}`;
+        try {
+          const resp = await fetch(`${endpoint}?limit=${limit}`);
+          if (!resp.ok) throw new Error('Failed to fetch failures');
+          const data = await resp.json();
+
+          currentFailures = data.failures;
+          const total = data.total;
+
+          if (total > 0) {
+            failuresCard.classList.remove('is-hidden');
+            failureCountBadge.textContent = total;
+            renderFailures(currentFailures);
+
+            if (total > 5 && !failuresExpanded) {
+              failuresPagination.classList.remove('is-hidden');
+              failuresShownCount.textContent = `Showing ${Math.min(5, total)} of ${total}`;
+            } 
+            else {
+              failuresPagination.classList.add('is-hidden');
+            }
           } 
           else {
-            failuresPagination.classList.add('is-hidden');
+            failuresCard.classList.add('is-hidden');
           }
-        } 
-        else {
-          failuresCard.classList.add('is-hidden');
+        } catch (err) {
+          console.error('Failed to load replication failures:', err);
         }
-      } catch (err) {
-        console.error('Failed to load replication failures:', err);
-      }
-    };
+      };
 
-    const renderFailures = (failures) => {
-      if (!failuresBody) return;
-      failuresBody.innerHTML = failures.map(f => `
-        <tr data-object-key="${escapeHtml(f.object_key)}">
-          <td class="bs-cell-clip" title="${escapeHtml(f.object_key)}">
-            <code class="ui-mono">${escapeHtml(f.object_key)}</code>
-          </td>
-          <td class="bs-cell-clip ui-muted" title="${escapeHtml(f.error_message)}">
-            ${f.permanent ? '<span class="ui-badge ui-badge-warn">Not retried</span> ' : ''}${escapeHtml(f.error_message)}
-          </td>
-          <td class="ui-muted">${new Date(f.timestamp * 1000).toLocaleString()}</td>
-          <td class="is-num">${f.failure_count}</td>
-          <td>
-            <div class="bs-row-actions">
-              <button class="ui-btn ui-btn-sm" type="button" data-retry-failure>Retry</button>
-              <button class="ui-btn ui-btn-sm" type="button" data-dismiss-failure>Dismiss</button>
-            </div>
-          </td>
-        </tr>
-      `).join('');
-    };
+      const renderFailures = (failures) => {
+        if (!failuresBody) return;
+        failuresBody.innerHTML = failures.map(f => `
+          <tr data-object-key="${escapeHtml(f.object_key)}">
+            <td class="bs-cell-clip" title="${escapeHtml(f.object_key)}">
+              <code class="ui-mono">${escapeHtml(f.object_key)}</code>
+            </td>
+            <td class="bs-cell-clip ui-muted" title="${escapeHtml(f.error_message)}">
+              ${f.permanent ? '<span class="ui-badge ui-badge-warn">Not retried</span> ' : ''}${escapeHtml(f.error_message)}
+            </td>
+            <td class="ui-muted">${new Date(f.timestamp * 1000).toLocaleString()}</td>
+            <td class="is-num">${f.failure_count}</td>
+            <td>
+              <div class="bs-row-actions">
+                <button class="ui-btn ui-btn-sm" type="button" data-retry-failure>Retry</button>
+                <button class="ui-btn ui-btn-sm" type="button" data-dismiss-failure>Dismiss</button>
+              </div>
+            </td>
+          </tr>
+        `).join('');
+      };
 
-    failuresBody?.addEventListener('click', (e) => {
-      const retryBtn = e.target.closest('[data-retry-failure]');
-      if (retryBtn) {
-        window.retryFailure(retryBtn, retryBtn.closest('tr')?.dataset.objectKey ?? '');
-        return;
-      }
-      const dismissBtn = e.target.closest('[data-dismiss-failure]');
-      if (dismissBtn) {
-        window.dismissFailure(dismissBtn, dismissBtn.closest('tr')?.dataset.objectKey ?? '');
-      }
-    });
-
-    window.retryFailure = async (btn, objectKey) => {
-      const originalHtml = btn.innerHTML;
-      btn.disabled = true;
-      btn.innerHTML = '<span class="ui-spinner" role="status"></span>';
-      const endpoint = failuresCard.dataset.retryEndpoint.replace('__KEY__', encodeURIComponent(objectKey));
-      try {
-        const resp = await fetch(endpoint, { method: 'POST' });
-        if (resp.ok) {
-          loadReplicationFailures();
+      failuresBody?.addEventListener('click', (e) => {
+        const retryBtn = e.target.closest('[data-retry-failure]');
+        if (retryBtn) {
+          window.retryFailure(retryBtn, retryBtn.closest('tr')?.dataset.objectKey ?? '');
+          return;
         }
-      } catch (err) {
-        console.error('Failed to retry:', err);
-        btn.disabled = false;
-        btn.innerHTML = originalHtml;
-      }
-    };
-
-    window.dismissFailure = async (btn, objectKey) => {
-      const originalHtml = btn.innerHTML;
-      btn.disabled = true;
-      btn.innerHTML = '<span class="ui-spinner" role="status"></span>';
-      const endpoint = failuresCard.dataset.dismissEndpoint.replace('__KEY__', encodeURIComponent(objectKey));
-      try {
-        const resp = await fetch(endpoint, { method: 'DELETE' });
-        if (resp.ok) {
-          loadReplicationFailures();
+        const dismissBtn = e.target.closest('[data-dismiss-failure]');
+        if (dismissBtn) {
+          window.dismissFailure(dismissBtn, dismissBtn.closest('tr')?.dataset.objectKey ?? '');
         }
-      } catch (err) {
-        console.error('Failed to dismiss:', err);
-        btn.disabled = false;
-        btn.innerHTML = originalHtml;
-      }
-    };
+      }, listenerOptions);
 
-    retryAllBtn?.addEventListener('click', async () => {
-      const btn = retryAllBtn;
-      const originalHtml = btn.innerHTML;
-      btn.disabled = true;
-      btn.innerHTML = '<span class="ui-spinner" role="status"></span> Retrying...';
-      const endpoint = failuresCard.dataset.retryAllEndpoint;
-      if (typeof window.__myfsioShowOptimisticRun === 'function') {
-        window.__myfsioShowOptimisticRun('retry_all');
-      }
-      try {
-        const resp = await fetch(endpoint, { method: 'POST' });
-        optimisticRunActive = false;
-        if (resp.ok) {
-          let body = null;
-          try { body = await resp.json(); } catch (_) {}
-          const startedRunId = body && body.run_id;
-          if (!startedRunId) {
-            const msg = (body && body.skipped && body.skipped > 0)
-              ? 'Retry-all could not start: target endpoint or rule is not currently usable.'
-              : 'No failures to retry.';
-            if (window.showToast) window.showToast(msg, 'Retry-all', 'info');
+      window.retryFailure = async (btn, objectKey) => {
+        const originalHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="ui-spinner" role="status"></span>';
+        const endpoint = failuresCard.dataset.retryEndpoint.replace('__KEY__', encodeURIComponent(objectKey));
+        try {
+          const resp = await fetch(endpoint, { method: 'POST' });
+          if (resp.ok) {
+            loadReplicationFailures();
           }
-          loadReplicationStats();
-          loadReplicationFailures();
-        } else if (resp.status === 409) {
-          let message = 'Another replication batch is running for this bucket. Try again when it finishes.';
-          try {
-            const data = await resp.json();
-            if (data && (data.error || data.message)) message = data.error || data.message;
-          } catch (_) {}
-          loadReplicationStats();
-          if (window.showToast) window.showToast(message, 'Conflict', 'warning');
-        } else {
-          loadReplicationStats();
-          if (window.showToast) window.showToast('Retry-all request failed', 'Error', 'danger');
+        } catch (err) {
+          console.error('Failed to retry:', err);
+          btn.disabled = false;
+          btn.innerHTML = originalHtml;
         }
-      } catch (err) {
-        console.error('Failed to retry all:', err);
-        optimisticRunActive = false;
-        loadReplicationStats();
-      } finally {
-        btn.disabled = false;
-        btn.innerHTML = originalHtml;
-      }
-    });
+      };
 
-    clearFailuresBtn?.addEventListener('click', () => {
-      clearFailuresModalInstance?.show();
-    });
-
-    confirmClearFailuresBtn?.addEventListener('click', async () => {
-      const btn = confirmClearFailuresBtn;
-      const originalHtml = btn.innerHTML;
-      btn.disabled = true;
-      btn.innerHTML = '<span class="ui-spinner" role="status"></span> Clearing...';
-      const endpoint = failuresCard.dataset.clearEndpoint;
-      try {
-        const resp = await fetch(endpoint, { method: 'DELETE' });
-        if (resp.ok) {
-          clearFailuresModalInstance?.hide();
-          loadReplicationFailures();
+      window.dismissFailure = async (btn, objectKey) => {
+        const originalHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="ui-spinner" role="status"></span>';
+        const endpoint = failuresCard.dataset.dismissEndpoint.replace('__KEY__', encodeURIComponent(objectKey));
+        try {
+          const resp = await fetch(endpoint, { method: 'DELETE' });
+          if (resp.ok) {
+            loadReplicationFailures();
+          }
+        } catch (err) {
+          console.error('Failed to dismiss:', err);
+          btn.disabled = false;
+          btn.innerHTML = originalHtml;
         }
-      } catch (err) {
-        console.error('Failed to clear failures:', err);
-      } finally {
-        btn.disabled = false;
-        btn.innerHTML = originalHtml;
-      }
-    });
+      };
 
-    showMoreFailuresBtn?.addEventListener('click', () => {
-      failuresExpanded = !failuresExpanded;
-      showMoreFailuresBtn.textContent = failuresExpanded ? 'Show less' : 'Show more...';
+      retryAllBtn?.addEventListener('click', async () => {
+        const btn = retryAllBtn;
+        const originalHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="ui-spinner" role="status"></span> Retrying...';
+        const endpoint = failuresCard.dataset.retryAllEndpoint;
+        if (typeof window.__myfsioShowOptimisticRun === 'function') {
+          window.__myfsioShowOptimisticRun('retry_all');
+        }
+        try {
+          const resp = await fetch(endpoint, { method: 'POST' });
+          optimisticRunActive = false;
+          if (resp.ok) {
+            let body = null;
+            try { body = await resp.json(); } catch (_) {}
+            const startedRunId = body && body.run_id;
+            if (!startedRunId) {
+              const msg = (body && body.skipped && body.skipped > 0)
+                ? 'Retry-all could not start: target endpoint or rule is not currently usable.'
+                : 'No failures to retry.';
+              if (window.showToast) window.showToast(msg, 'Retry-all', 'info');
+            }
+            loadReplicationStats();
+            loadReplicationFailures();
+          } else if (resp.status === 409) {
+            let message = 'Another replication batch is running for this bucket. Try again when it finishes.';
+            try {
+              const data = await resp.json();
+              if (data && (data.error || data.message)) message = data.error || data.message;
+            } catch (_) {}
+            loadReplicationStats();
+            if (window.showToast) window.showToast(message, 'Conflict', 'warning');
+          } else {
+            loadReplicationStats();
+            if (window.showToast) window.showToast('Retry-all request failed', 'Error', 'danger');
+          }
+        } catch (err) {
+          console.error('Failed to retry all:', err);
+          optimisticRunActive = false;
+          loadReplicationStats();
+        } finally {
+          btn.disabled = false;
+          btn.innerHTML = originalHtml;
+        }
+      }, listenerOptions);
+
+      clearFailuresBtn?.addEventListener('click', () => {
+        clearFailuresModalInstance?.show();
+      }, listenerOptions);
+
+      confirmClearFailuresBtn?.addEventListener('click', async () => {
+        const btn = confirmClearFailuresBtn;
+        const originalHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="ui-spinner" role="status"></span> Clearing...';
+        const endpoint = failuresCard.dataset.clearEndpoint;
+        try {
+          const resp = await fetch(endpoint, { method: 'DELETE' });
+          if (resp.ok) {
+            clearFailuresModalInstance?.hide();
+            loadReplicationFailures();
+          }
+        } catch (err) {
+          console.error('Failed to clear failures:', err);
+        } finally {
+          btn.disabled = false;
+          btn.innerHTML = originalHtml;
+        }
+      }, listenerOptions);
+
+      showMoreFailuresBtn?.addEventListener('click', () => {
+        failuresExpanded = !failuresExpanded;
+        showMoreFailuresBtn.textContent = failuresExpanded ? 'Show less' : 'Show more...';
+        loadReplicationFailures();
+      }, listenerOptions);
+
       loadReplicationFailures();
-    });
-
-    loadReplicationFailures();
+    }
   }
+  initReplicationMonitoring();
 
   const algoAes256Radio = document.getElementById('algo_aes256');
   const algoKmsRadio = document.getElementById('algo_kms');
@@ -4459,7 +4467,7 @@
         if (newPane) {
           replicationPane.innerHTML = newPane.innerHTML;
           initReplicationForms();
-          initReplicationStats();
+          initReplicationMonitoring();
         }
       })
       .catch(function (err) {
@@ -4492,32 +4500,7 @@
     });
   }
 
-  function initReplicationStats() {
-    var statsContainer = document.getElementById('replication-stats-cards');
-    if (!statsContainer) return;
-    var statusEndpoint = statsContainer.dataset.statusEndpoint;
-    if (!statusEndpoint) return;
-
-    var syncedEl = statsContainer.querySelector('[data-stat="synced"]');
-    var pendingEl = statsContainer.querySelector('[data-stat="pending"]');
-    var orphanedEl = statsContainer.querySelector('[data-stat="orphaned"]');
-    var bytesEl = statsContainer.querySelector('[data-stat="bytes"]');
-
-    fetch(statusEndpoint)
-      .then(function (resp) { return resp.json(); })
-      .then(function (data) {
-        if (syncedEl) syncedEl.textContent = data.objects_synced || 0;
-        if (pendingEl) pendingEl.textContent = data.objects_pending || 0;
-        if (orphanedEl) orphanedEl.textContent = data.objects_orphaned || 0;
-        if (bytesEl) bytesEl.textContent = formatBytes(data.bytes_synced || 0);
-      })
-      .catch(function (err) {
-        console.error('Failed to load replication stats:', err);
-      });
-  }
-
   initReplicationForms();
-  initReplicationStats();
 
   var deleteBucketForm = document.getElementById('deleteBucketForm');
   var deleteBucketConfirmName = document.getElementById('deleteBucketConfirmName');
