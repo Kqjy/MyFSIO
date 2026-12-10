@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 use crate::services::object_lock;
 
@@ -65,7 +65,7 @@ pub struct LifecycleService {
     storage: Arc<FsStorageBackend>,
     storage_root: PathBuf,
     config: LifecycleConfig,
-    running: Arc<RwLock<bool>>,
+    running: Arc<AtomicBool>,
     replication: Option<Arc<crate::services::replication::ReplicationManager>>,
 }
 
@@ -79,7 +79,7 @@ impl LifecycleService {
             storage,
             storage_root: storage_root.into(),
             config,
-            running: Arc::new(RwLock::new(false)),
+            running: Arc::new(AtomicBool::new(false)),
             replication: None,
         }
     }
@@ -125,17 +125,17 @@ impl LifecycleService {
     }
 
     pub async fn run_cycle(&self) -> Result<Value, String> {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
         {
-            let mut running = self.running.write().await;
-            if *running {
-                return Err("Lifecycle already running".to_string());
-            }
-            *running = true;
+            return Err("Lifecycle already running".to_string());
         }
-
-        let result = self.evaluate_rules().await;
-        *self.running.write().await = false;
-        Ok(result)
+        let _guard = RunGuard {
+            running: self.running.clone(),
+        };
+        Ok(self.evaluate_rules().await)
     }
 
     async fn evaluate_rules(&self) -> Value {
@@ -232,7 +232,7 @@ impl LifecycleService {
         result: &mut BucketLifecycleResult,
     ) -> Option<String> {
         let cutoff = match rule.expiration_days {
-            Some(days) => Utc::now() - Duration::days(days as i64),
+            Some(days) => cutoff_for_days(days)?,
             None => {
                 let expiration_date = rule.expiration_date?;
                 let now = Utc::now();
@@ -326,8 +326,7 @@ impl LifecycleService {
         rule: &ParsedLifecycleRule,
         result: &mut BucketLifecycleResult,
     ) -> Option<String> {
-        let days = rule.noncurrent_days?;
-        let cutoff = Utc::now() - Duration::days(days as i64);
+        let cutoff = cutoff_for_days(rule.noncurrent_days?)?;
         let versions_root = version_root_for_bucket(&self.storage_root, bucket);
         if !versions_root.exists() {
             return None;
@@ -464,12 +463,11 @@ impl LifecycleService {
         rule: &ParsedLifecycleRule,
         result: &mut BucketLifecycleResult,
     ) -> Option<String> {
-        let days = rule.abort_incomplete_multipart_days?;
-        let cutoff = Utc::now() - Duration::days(days as i64);
+        let cutoff = cutoff_for_days(rule.abort_incomplete_multipart_days?)?;
         match self.storage.list_multipart_uploads(bucket).await {
             Ok(uploads) => {
                 for upload in &uploads {
-                    if upload.initiated < cutoff {
+                    if upload.initiated < cutoff && upload.key.starts_with(&rule.prefix) {
                         if let Err(err) = self
                             .storage
                             .abort_multipart(bucket, &upload.upload_id)
@@ -865,7 +863,30 @@ fn validate_lifecycle_days(name: &str, text: &str) -> Result<(), LifecycleConfig
             name
         )));
     }
+    if parsed > MAX_LIFECYCLE_DAYS {
+        return Err(LifecycleConfigError::Invalid(format!(
+            "Lifecycle '{}' must not exceed {} days",
+            name, MAX_LIFECYCLE_DAYS
+        )));
+    }
     Ok(())
+}
+
+const MAX_LIFECYCLE_DAYS: i64 = 365_000;
+
+fn cutoff_for_days(days: u64) -> Option<DateTime<Utc>> {
+    let days = i64::try_from(days).ok()?;
+    Utc::now().checked_sub_signed(Duration::try_days(days)?)
+}
+
+struct RunGuard {
+    running: Arc<AtomicBool>,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
 }
 
 fn child_element<'a, 'input>(
@@ -1679,5 +1700,115 @@ mod tests {
             "once the date has passed every matching object expires regardless of its age"
         );
         assert!(storage.head_object("docs", "logs/file.txt").await.is_err());
+    }
+
+    fn backdate_upload(dir: &Path, upload_id: &str) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if entry.file_name().to_string_lossy() == upload_id {
+                for file in std::fs::read_dir(&path).unwrap().flatten() {
+                    let file_path = file.path();
+                    let Ok(content) = std::fs::read_to_string(&file_path) else {
+                        continue;
+                    };
+                    let Ok(mut manifest) = serde_json::from_str::<Value>(&content) else {
+                        continue;
+                    };
+                    if manifest.get("created_at").is_some() {
+                        manifest["created_at"] =
+                            Value::String((Utc::now() - Duration::days(30)).to_rfc3339());
+                        std::fs::write(&file_path, manifest.to_string()).unwrap();
+                    }
+                }
+            } else {
+                backdate_upload(&path, upload_id);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_incomplete_multipart_respects_rule_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FsStorageBackend::new(tmp.path().to_path_buf()));
+        storage.create_bucket("docs").await.unwrap();
+        let inside = storage
+            .initiate_multipart("docs", "logs/a.bin", None)
+            .await
+            .unwrap();
+        let outside = storage
+            .initiate_multipart("docs", "data/b.bin", None)
+            .await
+            .unwrap();
+        backdate_upload(tmp.path(), &inside);
+        backdate_upload(tmp.path(), &outside);
+
+        let lifecycle_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <LifecycleConfiguration>
+              <Rule>
+                <Status>Enabled</Status>
+                <Filter><Prefix>logs/</Prefix></Filter>
+                <AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload>
+              </Rule>
+            </LifecycleConfiguration>"#;
+        let mut config = storage.get_bucket_config("docs").await.unwrap();
+        config.lifecycle = Some(Value::String(lifecycle_xml.to_string()));
+        storage.set_bucket_config("docs", &config).await.unwrap();
+
+        let service =
+            LifecycleService::new(storage.clone(), tmp.path(), LifecycleConfig::default());
+        let result = service.run_cycle().await.unwrap();
+        assert_eq!(result["uploads_aborted"], 1);
+        let remaining = storage.list_multipart_uploads("docs").await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].upload_id, outside);
+    }
+
+    #[test]
+    fn rejects_lifecycle_days_beyond_limit() {
+        let xml = r#"<LifecycleConfiguration><Rule><Status>Enabled</Status><Expiration><Days>1000000000</Days></Expiration></Rule></LifecycleConfiguration>"#;
+        assert!(matches!(
+            validate_lifecycle_configuration(xml),
+            Err(LifecycleConfigError::Invalid(_))
+        ));
+        let ok = r#"<LifecycleConfiguration><Rule><Status>Enabled</Status><Expiration><Days>365000</Days></Expiration></Rule></LifecycleConfiguration>"#;
+        assert!(validate_lifecycle_configuration(ok).is_ok());
+    }
+
+    #[tokio::test]
+    async fn stored_huge_days_does_not_panic_or_wedge_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FsStorageBackend::new(tmp.path().to_path_buf()));
+        storage.create_bucket("docs").await.unwrap();
+        storage
+            .initiate_multipart("docs", "a.bin", None)
+            .await
+            .unwrap();
+        let lifecycle_xml = r#"<LifecycleConfiguration>
+              <Rule>
+                <Status>Enabled</Status>
+                <Expiration><Days>1000000000</Days></Expiration>
+                <NoncurrentVersionExpiration><NoncurrentDays>18446744073709551615</NoncurrentDays></NoncurrentVersionExpiration>
+                <AbortIncompleteMultipartUpload><DaysAfterInitiation>1000000000</DaysAfterInitiation></AbortIncompleteMultipartUpload>
+              </Rule>
+            </LifecycleConfiguration>"#;
+        let mut config = storage.get_bucket_config("docs").await.unwrap();
+        config.lifecycle = Some(Value::String(lifecycle_xml.to_string()));
+        storage.set_bucket_config("docs", &config).await.unwrap();
+
+        let service =
+            LifecycleService::new(storage.clone(), tmp.path(), LifecycleConfig::default());
+        service.run_cycle().await.unwrap();
+        let result = service.run_cycle().await.unwrap();
+        assert_eq!(result["uploads_aborted"], 0);
+    }
+
+    #[test]
+    fn cutoff_for_days_handles_overflow() {
+        assert!(cutoff_for_days(30).is_some());
+        assert!(cutoff_for_days(1_000_000_000).is_none());
+        assert!(cutoff_for_days(u64::MAX).is_none());
     }
 }
