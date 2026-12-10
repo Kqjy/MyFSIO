@@ -1760,7 +1760,7 @@ mod tests {
         let service =
             LifecycleService::new(storage.clone(), tmp.path(), LifecycleConfig::default());
         let result = service.run_cycle().await.unwrap();
-        assert_eq!(result["uploads_aborted"], 1);
+        assert_eq!(result["multipart_aborted"], 1);
         let remaining = storage.list_multipart_uploads("docs").await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].upload_id, outside);
@@ -1802,7 +1802,7 @@ mod tests {
             LifecycleService::new(storage.clone(), tmp.path(), LifecycleConfig::default());
         service.run_cycle().await.unwrap();
         let result = service.run_cycle().await.unwrap();
-        assert_eq!(result["uploads_aborted"], 0);
+        assert_eq!(result["multipart_aborted"], 0);
     }
 
     #[test]
