@@ -146,9 +146,9 @@ impl FsStorageBackend {
         F: FnOnce(&mut BucketConfig),
     {
         run_blocking(move || {
-            self.require_bucket(bucket_name)?;
             let lock = self.bucket_config_lock(bucket_name);
             let _guard = lock.lock();
+            self.require_bucket(bucket_name)?;
             let mut config = self.read_bucket_config_sync(bucket_name);
             if config.unreadable {
                 return Err(StorageError::Internal(format!(

@@ -148,7 +148,7 @@ async fn test_delete_bucket_waits_for_in_flight_object_commit() {
         let backend = backend.clone();
         tokio::spawn(async move { backend.delete_bucket("race-bucket").await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(!deleter.is_finished());
 
     let committed = dir.path().join("race-bucket").join("late.txt");
@@ -1408,5 +1408,104 @@ async fn version_storage_file_vs_directory_collisions_are_rejected() {
             "{key}: {err:?}"
         );
         assert!(live.is_file());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_put_object_races_delete_bucket() {
+    for round in 0..20 {
+        let (dir, backend) = create_test_backend();
+        let backend = std::sync::Arc::new(backend);
+        backend.create_bucket("race-bucket").await.unwrap();
+        let putter = {
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                let data: AsyncReadStream = Box::pin(std::io::Cursor::new(b"data".to_vec()));
+                backend
+                    .put_object("race-bucket", "obj.txt", data, None)
+                    .await
+            })
+        };
+        let deleter = {
+            let backend = backend.clone();
+            tokio::spawn(async move { backend.delete_bucket("race-bucket").await })
+        };
+        let put = putter.await.unwrap();
+        let delete = deleter.await.unwrap();
+        match (put, delete) {
+            (Ok(_), Err(StorageError::BucketNotEmpty(_))) => {
+                assert!(dir.path().join("race-bucket").join("obj.txt").exists());
+            }
+            (Err(StorageError::BucketNotFound(_)), Ok(())) => {
+                assert!(!backend.bucket_exists("race-bucket").await.unwrap());
+            }
+            other => panic!("round {round}: unexpected outcome {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_delete_bucket_reports_missing_bucket() {
+    for round in 0..20 {
+        let (_dir, backend) = create_test_backend();
+        let backend = std::sync::Arc::new(backend);
+        backend.create_bucket("race-bucket").await.unwrap();
+        let first = {
+            let backend = backend.clone();
+            tokio::spawn(async move { backend.delete_bucket("race-bucket").await })
+        };
+        let second = {
+            let backend = backend.clone();
+            tokio::spawn(async move { backend.delete_bucket("race-bucket").await })
+        };
+        let results = [first.await.unwrap(), second.await.unwrap()];
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        let missing = results
+            .iter()
+            .filter(|r| matches!(r, Err(StorageError::BucketNotFound(_))))
+            .count();
+        assert_eq!((ok, missing), (1, 1), "round {round}: {results:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_initiate_multipart_races_delete_bucket() {
+    for round in 0..20 {
+        let (_dir, backend) = create_test_backend();
+        let backend = std::sync::Arc::new(backend);
+        backend.create_bucket("race-bucket").await.unwrap();
+        let initiator = {
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                backend
+                    .initiate_multipart("race-bucket", "big.bin", None)
+                    .await
+            })
+        };
+        let deleter = {
+            let backend = backend.clone();
+            tokio::spawn(async move { backend.delete_bucket("race-bucket").await })
+        };
+        let initiated = initiator.await.unwrap();
+        let delete = deleter.await.unwrap();
+        match (initiated, delete) {
+            (Ok(_), Err(StorageError::BucketNotEmpty(_))) => {
+                assert_eq!(
+                    backend
+                        .list_multipart_uploads("race-bucket")
+                        .await
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+            (Err(StorageError::BucketNotFound(_)), Ok(())) => {
+                let leftover = backend.multipart_bucket_root("race-bucket");
+                assert!(
+                    !leftover.exists() || std::fs::read_dir(&leftover).unwrap().next().is_none()
+                );
+            }
+            other => panic!("round {round}: unexpected outcome {other:?}"),
+        }
     }
 }

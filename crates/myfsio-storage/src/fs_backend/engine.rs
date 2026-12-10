@@ -96,8 +96,9 @@ impl crate::traits::StorageEngine for FsStorageBackend {
 
     async fn delete_bucket(&self, name: &str) -> StorageResult<()> {
         run_blocking(|| {
-            let bucket_path = self.require_bucket(name)?;
+            Self::guard_bucket_name(name)?;
             let _object_guards = self.lock_all_object_stripes_write();
+            let bucket_path = self.require_bucket(name)?;
             let (has_objects, has_versions, has_multipart) = self
                 .check_bucket_contents_sync(&bucket_path)
                 .map_err(StorageError::Io)?;
@@ -117,6 +118,8 @@ impl crate::traits::StorageEngine for FsStorageBackend {
 
             let rebuild_lock = self.get_list_rebuild_lock(name);
             let _rebuild_guard = rebuild_lock.lock();
+            let config_lock = self.bucket_config_lock(name);
+            let _config_guard = config_lock.lock();
             self.discard_listing_index_locked_sync(name);
             Self::remove_tree(&bucket_path).map_err(StorageError::Io)?;
             Self::remove_tree(&self.system_bucket_root(name)).map_err(StorageError::Io)?;
@@ -1268,8 +1271,10 @@ impl crate::traits::StorageEngine for FsStorageBackend {
         metadata: Option<HashMap<String, String>>,
     ) -> StorageResult<String> {
         run_blocking(|| {
-            self.require_bucket(bucket)?;
+            Self::guard_bucket_name(bucket)?;
             self.validate_key(key)?;
+            let _guard = self.get_object_lock(bucket, key).read();
+            self.require_bucket(bucket)?;
 
             let upload_id = Uuid::new_v4().to_string().replace('-', "");
             let upload_dir = self.multipart_bucket_root(bucket).join(&upload_id);
@@ -1642,9 +1647,9 @@ impl crate::traits::StorageEngine for FsStorageBackend {
 
     async fn set_bucket_config(&self, bucket: &str, config: &BucketConfig) -> StorageResult<()> {
         run_blocking(|| {
-            self.require_bucket(bucket)?;
             let lock = self.bucket_config_lock(bucket);
             let _guard = lock.lock();
+            self.require_bucket(bucket)?;
             self.write_bucket_config_sync(bucket, config)
                 .map_err(StorageError::Io)
         })
