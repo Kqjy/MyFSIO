@@ -384,16 +384,25 @@ pub(super) fn resolve_copy_source_sse_c_key(
     stored_metadata: &HashMap<String, String>,
 ) -> Result<Option<Vec<u8>>, Response> {
     let provided = extract_copy_source_sse_c_key(headers)?;
-    let Some(stored_md5) = stored_metadata.get(SSE_C_KEY_MD5_META) else {
+    let source_needs_customer_key = mpu_is_sse_c(stored_metadata)
+        || matches!(
+            myfsio_crypto::encryption::EncryptionMetadata::from_metadata(stored_metadata),
+            Some(info) if info.algorithm == "AES256" && info.encrypted_data_key.is_none()
+        );
+    let stored_md5 = stored_metadata.get(SSE_C_KEY_MD5_META);
+    if stored_md5.is_none() && !source_needs_customer_key {
         return Ok(provided);
-    };
+    }
     let Some(key) = provided else {
         return Err(s3_error_response(S3Error::new(
             S3ErrorCode::InvalidRequest,
             "Copy source was created with SSE-C; the copy-source SSE-C key headers are required",
         )));
     };
-    if !constant_time_eq(sse_c_key_md5(&key).as_bytes(), stored_md5.as_bytes()) {
+    let matches = stored_md5.is_some_and(|stored_md5| {
+        constant_time_eq(sse_c_key_md5(&key).as_bytes(), stored_md5.as_bytes())
+    });
+    if !matches {
         return Err(s3_error_response(S3Error::new(
             S3ErrorCode::AccessDenied,
             "The copy-source SSE-C customer key does not match the key used to encrypt this object",

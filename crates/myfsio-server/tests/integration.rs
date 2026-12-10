@@ -13333,6 +13333,17 @@ async fn test_app_sse_c() -> (axum::Router, tempfile::TempDir) {
 }
 
 async fn test_app_sse_c_with_min(min_part_size: u64) -> (axum::Router, tempfile::TempDir) {
+    let (app, tmp, _state) = test_app_sse_c_with_state(min_part_size).await;
+    (app, tmp)
+}
+
+async fn test_app_sse_c_with_state(
+    min_part_size: u64,
+) -> (
+    axum::Router,
+    tempfile::TempDir,
+    myfsio_server::state::AppState,
+) {
     let tmp = tempfile::TempDir::new().unwrap();
     let iam_path = tmp.path().join(".myfsio.sys").join("config");
     std::fs::create_dir_all(&iam_path).unwrap();
@@ -13402,8 +13413,8 @@ async fn test_app_sse_c_with_min(min_part_size: u64) -> (axum::Router, tempfile:
     let state = myfsio_server::state::AppState::new_with_encryption(config)
         .await
         .expect("encryption initialization should succeed");
-    let app = myfsio_server::create_router(state);
-    (app, tmp)
+    let app = myfsio_server::create_router(state.clone());
+    (app, tmp, state)
 }
 
 fn sse_c_triplet(key: &[u8; 32]) -> (String, String) {
@@ -20940,6 +20951,132 @@ async fn test_sse_c_copy_destination_rejects_wrong_customer_key() {
             Some(&dest_key),
             Body::empty(),
         ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_bytes(resp).await, plaintext);
+}
+
+#[tokio::test]
+async fn test_sse_c_copy_source_without_stored_md5_fails_closed() {
+    let (app, _tmp, state) = test_app_sse_c_with_state(1).await;
+    let app = app.into_service();
+
+    let key = [0x81u8; 32];
+    let bucket = "ssec-copy-nomd5";
+
+    tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(Method::PUT, &format!("/{bucket}"), Body::empty()),
+    )
+    .await
+    .unwrap();
+    let put = tower::ServiceExt::oneshot(
+        app.clone(),
+        sse_c_request(
+            Method::PUT,
+            &format!("/{bucket}/src.bin"),
+            Some(&key),
+            Body::from(vec![7u8; 1024]),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+
+    let mut meta = state
+        .storage
+        .get_object_metadata(bucket, "src.bin")
+        .await
+        .unwrap();
+    assert!(meta
+        .remove("x-amz-server-side-encryption-customer-key-MD5")
+        .is_some());
+    state
+        .storage
+        .put_object_metadata(bucket, "src.bin", &meta)
+        .await
+        .unwrap();
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        copy_source_sse_c_request(
+            Method::PUT,
+            &format!("/{bucket}/no-key.bin"),
+            &format!("/{bucket}/src.bin"),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        copy_source_sse_c_request(
+            Method::PUT,
+            &format!("/{bucket}/with-key.bin"),
+            &format!("/{bucket}/src.bin"),
+            Some(&key),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_sse_c_copy_to_unencrypted_destination_drops_key_md5() {
+    let (app, _tmp, state) = test_app_sse_c_with_state(1).await;
+    let app = app.into_service();
+
+    let key = [0x91u8; 32];
+    let bucket = "ssec-copy-plain";
+    let plaintext: Vec<u8> = (0..1500u32).map(|i| (i % 199) as u8).collect();
+
+    tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(Method::PUT, &format!("/{bucket}"), Body::empty()),
+    )
+    .await
+    .unwrap();
+    let put = tower::ServiceExt::oneshot(
+        app.clone(),
+        sse_c_request(
+            Method::PUT,
+            &format!("/{bucket}/src.bin"),
+            Some(&key),
+            Body::from(plaintext.clone()),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        copy_source_sse_c_request(
+            Method::PUT,
+            &format!("/{bucket}/dst.bin"),
+            &format!("/{bucket}/src.bin"),
+            Some(&key),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let meta = state
+        .storage
+        .get_object_metadata(bucket, "dst.bin")
+        .await
+        .unwrap();
+    assert!(!meta.contains_key("x-amz-server-side-encryption-customer-key-MD5"));
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(Method::GET, &format!("/{bucket}/dst.bin"), Body::empty()),
     )
     .await
     .unwrap();
