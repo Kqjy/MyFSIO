@@ -1441,11 +1441,12 @@ impl ReplicationManager {
             Some(r) if r.enabled => r,
             _ => return ReplicationTriggerOutcome::NotApplicable,
         };
+        let kind = op_kind_for_action(&action);
+        if !rule_covers(&rule, &key, kind) {
+            return ReplicationTriggerOutcome::NotApplicable;
+        }
         let connection = match self.connections.get(&rule.target_connection_id) {
             Some(c) => c,
-            None if !rule_covers(&rule, &key, op_kind_for_action(&action)) => {
-                return ReplicationTriggerOutcome::NotApplicable;
-            }
             None => {
                 tracing::warn!(
                     "Replication skipped for {}/{}: connection {} not found",
@@ -1456,10 +1457,6 @@ impl ReplicationManager {
                 return ReplicationTriggerOutcome::Failed;
             }
         };
-        let kind = op_kind_for_action(&action);
-        if !rule_covers(&rule, &key, kind) {
-            return ReplicationTriggerOutcome::NotApplicable;
-        }
         let Some(entry) = self
             .prepare_ledger_entry(&bucket, &key, &rule, kind, generation)
             .await
@@ -4128,6 +4125,76 @@ mod tests {
             "any/key",
             ReplicationOpKind::DeleteMarker
         ));
+    }
+
+    fn ledger_entry_count(manager: &ReplicationManager, bucket: &str) -> usize {
+        match manager.ledger.load(bucket, None).unwrap() {
+            LoadResult::Loaded(entries) => entries.len(),
+            LoadResult::Missing => 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn trigger_skips_excluded_prefixes_and_deletions_without_side_effects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = Arc::new(build_test_manager_at(tmp.path()));
+        manager.storage.create_bucket("bucket").await.unwrap();
+        let mut rule = test_rule("bucket");
+        rule.sync_deletions = false;
+        rule.filter_prefix = Some("public/".to_string());
+        manager.set_rule(rule).unwrap();
+
+        for (key, action) in [
+            ("private/secret.txt", "write"),
+            ("public/a.txt", "delete"),
+            ("public/a.txt", "delete-marker"),
+        ] {
+            let outcome = manager
+                .clone()
+                .trigger(
+                    "bucket".to_string(),
+                    key.to_string(),
+                    action.to_string(),
+                    Some("generation-1".to_string()),
+                )
+                .await;
+            assert!(
+                matches!(outcome, ReplicationTriggerOutcome::NotApplicable),
+                "{key} {action} must not replicate"
+            );
+        }
+        assert_eq!(manager.queue_depth(), 0);
+        assert_eq!(manager.get_failure_count("bucket"), 0);
+        assert_eq!(ledger_entry_count(&manager, "bucket"), 0);
+
+        let outcome = manager
+            .clone()
+            .trigger(
+                "bucket".to_string(),
+                "public/a.txt".to_string(),
+                "write".to_string(),
+                Some("generation-1".to_string()),
+            )
+            .await;
+        assert!(matches!(outcome, ReplicationTriggerOutcome::Enqueued));
+        assert_eq!(manager.queue_depth(), 1);
+        assert_eq!(manager.get_failure_count("bucket"), 0);
+
+        let mut rule = test_rule("bucket");
+        rule.filter_prefix = Some("public/".to_string());
+        manager.set_rule(rule).unwrap();
+        let outcome = manager
+            .clone()
+            .trigger(
+                "bucket".to_string(),
+                "public/a.txt".to_string(),
+                "delete".to_string(),
+                Some("generation-2".to_string()),
+            )
+            .await;
+        assert!(matches!(outcome, ReplicationTriggerOutcome::Enqueued));
+        assert_eq!(manager.queue_depth(), 2);
+        assert_eq!(manager.get_failure_count("bucket"), 1);
     }
 
     #[test]

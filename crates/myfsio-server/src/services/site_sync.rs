@@ -524,7 +524,7 @@ fn resolve_conflict_decision(
     remote_etag: &str,
     clock_skew_tolerance: f64,
 ) -> &'static str {
-    if remote_etag == local_etag {
+    if !remote_etag.is_empty() && remote_etag == local_etag {
         return "skip";
     }
     if (remote_ts - local_ts).abs() < clock_skew_tolerance {
@@ -701,6 +701,12 @@ mod tests {
     }
 
     #[test]
+    fn empty_etags_outside_skew_fall_back_to_timestamps() {
+        assert_eq!(resolve_conflict_decision(100.0, "", 200.0, "", 1.0), "pull");
+        assert_eq!(resolve_conflict_decision(200.0, "", 100.0, "", 1.0), "keep");
+    }
+
+    #[test]
     fn conflict_resolution_converges_from_both_sides() {
         let mut state: u64 = 0x1234_5678_9ABC_DEF0;
         let mut next = move || {
@@ -719,7 +725,7 @@ mod tests {
             let a_decision = resolve_conflict_decision(ts_a, &etag_a, ts_b, &etag_b, tolerance);
             let b_decision = resolve_conflict_decision(ts_b, &etag_b, ts_a, &etag_a, tolerance);
 
-            if etag_a == etag_b && (ts_a - ts_b).abs() < tolerance {
+            if !etag_a.is_empty() && etag_a == etag_b {
                 assert_eq!(a_decision, "skip");
                 assert_eq!(b_decision, "skip");
                 continue;
