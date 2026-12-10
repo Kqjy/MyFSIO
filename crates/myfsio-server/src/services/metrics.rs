@@ -601,7 +601,7 @@ impl MetricsService {
             .join("operation_metrics.json");
 
         let mut snapshots = load_snapshots(&snapshots_path);
-        let cutoff = now_secs() - (config.retention_hours * 3600) as f64;
+        let cutoff = now_secs() - config.retention_hours.saturating_mul(3600) as f64;
         snapshots.retain(|s| s.epoch_secs() > cutoff);
         let started_at = now_secs();
 
@@ -717,7 +717,7 @@ impl MetricsService {
     }
 
     fn collect_span(&self, span_seconds: u64, scope: MetricsScope) -> RangeWindow {
-        let span_seconds = span_seconds.min(self.config.retention_hours.max(1) * 3600);
+        let span_seconds = span_seconds.min(self.config.retention_hours.max(1).saturating_mul(3600));
         let now = now_secs();
         let cutoff = now - span_seconds as f64;
         let (snapshots, live, window_start) = {
@@ -884,7 +884,7 @@ impl MetricsService {
         let mut inner = self.inner.lock();
         let now = now_secs();
         let window_seconds = (now - inner.window_start).max(0.0) as u64;
-        let cutoff = now - (self.config.retention_hours * 3600) as f64;
+        let cutoff = now - self.config.retention_hours.saturating_mul(3600) as f64;
         let before_prune = inner.snapshots.len();
         inner.snapshots.retain(|s| s.epoch_secs() > cutoff);
         let pruned = inner.snapshots.len() != before_prune;
@@ -1139,8 +1139,15 @@ mod tests {
     #[test]
     fn huge_hours_do_not_panic() {
         let tmp = tempdir().unwrap();
-        let metrics = service(tmp.path());
+        let metrics = MetricsService::new(
+            tmp.path(),
+            MetricsConfig {
+                interval_minutes: 5,
+                retention_hours: u64::MAX,
+            },
+        );
         record_api_error(&metrics, "AccessDenied", "bucket-a", 1);
+        metrics.take_snapshot();
         metrics.get_history(Some(u64::MAX), MetricsScope::All);
         metrics.recent_errors(10, None, None, MetricsScope::All, Some(u64::MAX));
         metrics.error_summary(u64::MAX, MetricsScope::All);
