@@ -1443,6 +1443,9 @@ impl ReplicationManager {
         };
         let connection = match self.connections.get(&rule.target_connection_id) {
             Some(c) => c,
+            None if !rule_covers(&rule, &key, op_kind_for_action(&action)) => {
+                return ReplicationTriggerOutcome::NotApplicable;
+            }
             None => {
                 tracing::warn!(
                     "Replication skipped for {}/{}: connection {} not found",
@@ -1453,11 +1456,10 @@ impl ReplicationManager {
                 return ReplicationTriggerOutcome::Failed;
             }
         };
-        let kind = match action.as_str() {
-            "delete-marker" => ReplicationOpKind::DeleteMarker,
-            "delete" => ReplicationOpKind::Delete,
-            _ => ReplicationOpKind::Put,
-        };
+        let kind = op_kind_for_action(&action);
+        if !rule_covers(&rule, &key, kind) {
+            return ReplicationTriggerOutcome::NotApplicable;
+        }
         let Some(entry) = self
             .prepare_ledger_entry(&bucket, &key, &rule, kind, generation)
             .await
@@ -3776,6 +3778,24 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn op_kind_for_action(action: &str) -> ReplicationOpKind {
+    match action {
+        "delete-marker" => ReplicationOpKind::DeleteMarker,
+        "delete" => ReplicationOpKind::Delete,
+        _ => ReplicationOpKind::Put,
+    }
+}
+
+fn rule_covers(rule: &ReplicationRule, key: &str, kind: ReplicationOpKind) -> bool {
+    if kind != ReplicationOpKind::Put && !rule.sync_deletions {
+        return false;
+    }
+    match rule.filter_prefix.as_deref() {
+        Some(prefix) => key.starts_with(prefix),
+        None => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4068,6 +4088,46 @@ mod tests {
             .filter_map(|e| e.ok())
             .collect();
         assert!(entries.is_empty(), "first run must not create artifacts");
+    }
+
+    #[test]
+    fn rule_covers_honours_prefix_and_sync_deletions() {
+        let mut rule = ReplicationRule {
+            bucket_name: "bucket".to_string(),
+            target_connection_id: "connection".to_string(),
+            target_bucket: "mirror".to_string(),
+            enabled: true,
+            mode: MODE_NEW_ONLY.to_string(),
+            created_at: None,
+            stats: ReplicationStats::default(),
+            sync_deletions: false,
+            last_pull_at: None,
+            filter_prefix: Some("public/".to_string()),
+        };
+        assert!(rule_covers(&rule, "public/a.txt", ReplicationOpKind::Put));
+        assert!(!rule_covers(
+            &rule,
+            "private/secret.txt",
+            ReplicationOpKind::Put
+        ));
+        assert!(!rule_covers(
+            &rule,
+            "public/a.txt",
+            ReplicationOpKind::Delete
+        ));
+        assert!(!rule_covers(
+            &rule,
+            "public/a.txt",
+            ReplicationOpKind::DeleteMarker
+        ));
+        rule.sync_deletions = true;
+        rule.filter_prefix = None;
+        assert!(rule_covers(&rule, "any/key", ReplicationOpKind::Delete));
+        assert!(rule_covers(
+            &rule,
+            "any/key",
+            ReplicationOpKind::DeleteMarker
+        ));
     }
 
     #[test]

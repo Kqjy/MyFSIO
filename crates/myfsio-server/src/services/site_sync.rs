@@ -524,10 +524,10 @@ fn resolve_conflict_decision(
     remote_etag: &str,
     clock_skew_tolerance: f64,
 ) -> &'static str {
+    if remote_etag == local_etag {
+        return "skip";
+    }
     if (remote_ts - local_ts).abs() < clock_skew_tolerance {
-        if remote_etag == local_etag {
-            return "skip";
-        }
         if remote_etag > local_etag {
             return "pull";
         }
@@ -672,6 +672,18 @@ mod tests {
     fn identical_etags_inside_the_skew_window_are_skipped() {
         assert_eq!(
             resolve_conflict_decision(100.0, "same", 100.5, "same", 1.0),
+            "skip"
+        );
+    }
+
+    #[test]
+    fn identical_etags_outside_the_skew_window_are_skipped() {
+        assert_eq!(
+            resolve_conflict_decision(0.0, "same", 60.0, "same", 1.0),
+            "skip"
+        );
+        assert_eq!(
+            resolve_conflict_decision(120.0, "same", 60.0, "same", 1.0),
             "skip"
         );
     }
