@@ -247,7 +247,10 @@ mod tests {
             log.record(entry(&format!("a{}", i)));
         }
         let recent = log.read_recent(3);
-        let actions: Vec<_> = recent.iter().map(|v| v["action"].as_str().unwrap()).collect();
+        let actions: Vec<_> = recent
+            .iter()
+            .map(|v| v["action"].as_str().unwrap())
+            .collect();
         assert_eq!(actions, vec!["a49", "a48", "a47"]);
     }
 
