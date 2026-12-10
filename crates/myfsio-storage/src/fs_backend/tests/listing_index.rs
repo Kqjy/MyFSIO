@@ -1422,3 +1422,63 @@ async fn test_delete_marker_preserves_quota_accounting_until_version_purge() {
     assert_eq!(stats.total_bytes(), 0);
     assert_eq!(stats.total_objects(), 0);
 }
+
+#[test]
+fn test_listing_index_failed_compaction_reuses_seal_without_new_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let listing_dir = dir.path().join("listing");
+    let mut index = BucketListingIndex::from_records(listing_dir.clone(), Vec::new(), 1);
+    index.persist_rebuilt().unwrap();
+    index
+        .apply_put(ListingRecord::new(
+            "a.txt".to_string(),
+            1,
+            1.0,
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+    let journal_count = || {
+        std::fs::read_dir(&listing_dir)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("journal")
+            })
+            .count()
+    };
+    index.request_compaction_retry();
+    let first = index.seal_for_compaction().unwrap().unwrap();
+    let journals_after_first_seal = journal_count();
+
+    for _ in 0..5 {
+        index.retain_unfinished_seal(first.clone());
+        index.request_compaction_retry();
+        let again = index.seal_for_compaction().unwrap().unwrap();
+        assert_eq!(again.cutoff_generation, first.cutoff_generation);
+        assert_eq!(journal_count(), journals_after_first_seal);
+    }
+
+    index.request_compaction_retry();
+    let fresh = index.seal_for_compaction().unwrap().unwrap();
+    assert_eq!(fresh.cutoff_generation, first.cutoff_generation + 1);
+}
+
+#[test]
+fn test_listing_index_invalidate_drops_unfinished_seal() {
+    let dir = tempfile::tempdir().unwrap();
+    let listing_dir = dir.path().join("listing");
+    let mut index = BucketListingIndex::from_records(listing_dir, Vec::new(), 1);
+    index.persist_rebuilt().unwrap();
+    index.request_compaction_retry();
+    let sealed = index.seal_for_compaction().unwrap().unwrap();
+    index.retain_unfinished_seal(sealed);
+    index.invalidate();
+    index.request_compaction_retry();
+    assert!(index.seal_for_compaction().unwrap().is_none());
+}

@@ -118,6 +118,7 @@ pub(crate) struct BucketListingIndex {
     compact_min_ops: usize,
     compact_pending: bool,
     compaction_installing: bool,
+    unfinished_seal: Option<SealedListingCompaction>,
     identity: u64,
     valid: bool,
 }
@@ -162,6 +163,7 @@ impl BucketListingIndex {
             compact_min_ops,
             compact_pending: false,
             compaction_installing: false,
+            unfinished_seal: None,
             identity: next_identity(),
             valid: true,
         }
@@ -225,6 +227,7 @@ impl BucketListingIndex {
             compact_min_ops,
             compact_pending: partial_tail,
             compaction_installing: false,
+            unfinished_seal: None,
             identity: next_identity(),
             valid: true,
         })
@@ -265,6 +268,7 @@ impl BucketListingIndex {
     pub(crate) fn invalidate(&mut self) {
         self.valid = false;
         self.journal = None;
+        self.unfinished_seal = None;
     }
 
     pub(crate) fn apply_put(&mut self, record: ListingRecord) -> std::io::Result<()> {
@@ -357,11 +361,23 @@ impl BucketListingIndex {
         }
     }
 
+    pub(crate) fn retain_unfinished_seal(&mut self, sealed: SealedListingCompaction) {
+        if self.valid && !self.compaction_installing && self.can_install(&sealed) {
+            self.unfinished_seal = Some(sealed);
+        }
+    }
+
     pub(crate) fn seal_for_compaction(
         &mut self,
     ) -> std::io::Result<Option<SealedListingCompaction>> {
         if !self.valid || !self.compact_pending {
             return Ok(None);
+        }
+        if let Some(sealed) = self.unfinished_seal.take() {
+            if self.can_install(&sealed) {
+                self.compact_pending = false;
+                return Ok(Some(sealed));
+            }
         }
         let journal = self
             .journal
