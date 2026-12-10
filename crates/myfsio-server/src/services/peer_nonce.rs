@@ -20,12 +20,14 @@ struct PersistedNonces {
 struct PeerNonceState {
     nonces: BTreeMap<String, i64>,
     load_error: Option<String>,
+    generation: u64,
 }
 
 pub struct PeerNonceStore {
     path: PathBuf,
     tolerance_seconds: i64,
     state: Mutex<PeerNonceState>,
+    persisted_generation: Mutex<u64>,
     #[cfg(feature = "failpoints")]
     storage_root: PathBuf,
 }
@@ -74,7 +76,12 @@ impl PeerNonceStore {
         let store = Self {
             path,
             tolerance_seconds,
-            state: Mutex::new(PeerNonceState { nonces, load_error }),
+            state: Mutex::new(PeerNonceState {
+                nonces,
+                load_error,
+                generation: 0,
+            }),
+            persisted_generation: Mutex::new(0),
             #[cfg(feature = "failpoints")]
             storage_root: storage_root.to_path_buf(),
         };
@@ -89,28 +96,57 @@ impl PeerNonceStore {
         store
     }
 
-    pub fn record(&self, nonce: &str) -> Result<NonceRecordOutcome, String> {
-        self.record_at(nonce, chrono::Utc::now().timestamp())
+    pub fn record(
+        &self,
+        nonce: &str,
+        request_timestamp: i64,
+    ) -> Result<NonceRecordOutcome, String> {
+        let now = chrono::Utc::now().timestamp();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.record_at(nonce, request_timestamp, now))
+            }
+            _ => self.record_at(nonce, request_timestamp, now),
+        }
     }
 
-    fn record_at(&self, nonce: &str, now: i64) -> Result<NonceRecordOutcome, String> {
-        let mut state = self.state.lock();
-        if let Some(error) = &state.load_error {
-            return Err(error.clone());
-        }
-        let mut next = state.nonces.clone();
-        prune_nonces(&mut next, now, self.tolerance_seconds);
-        let outcome = if next.contains_key(nonce) {
-            NonceRecordOutcome::Replay
-        } else {
-            next.insert(nonce.to_string(), now);
-            NonceRecordOutcome::Recorded
+    fn record_at(
+        &self,
+        nonce: &str,
+        request_timestamp: i64,
+        now: i64,
+    ) -> Result<NonceRecordOutcome, String> {
+        let (snapshot, generation) = {
+            let mut state = self.state.lock();
+            if let Some(error) = &state.load_error {
+                return Err(error.clone());
+            }
+            prune_nonces(&mut state.nonces, now, self.tolerance_seconds);
+            if state.nonces.contains_key(nonce) {
+                return Ok(NonceRecordOutcome::Replay);
+            }
+            state.nonces.insert(nonce.to_string(), request_timestamp);
+            state.generation += 1;
+            (state.nonces.clone(), state.generation)
         };
-        if next != state.nonces {
-            self.persist(&next)?;
-            state.nonces = next;
+        let mut persisted_generation = self.persisted_generation.lock();
+        if *persisted_generation >= generation {
+            return Ok(NonceRecordOutcome::Recorded);
         }
-        Ok(outcome)
+        match self.persist(&snapshot) {
+            Ok(()) => {
+                *persisted_generation = generation;
+                Ok(NonceRecordOutcome::Recorded)
+            }
+            Err(error) => {
+                drop(persisted_generation);
+                let mut state = self.state.lock();
+                if state.nonces.get(nonce) == Some(&request_timestamp) {
+                    state.nonces.remove(nonce);
+                }
+                Err(error)
+            }
+        }
     }
 
     fn persist(&self, nonces: &BTreeMap<String, i64>) -> Result<(), String> {
@@ -129,8 +165,8 @@ impl PeerNonceStore {
 }
 
 fn prune_nonces(nonces: &mut BTreeMap<String, i64>, now: i64, tolerance_seconds: i64) {
-    let cutoff = now.saturating_sub(tolerance_seconds);
-    nonces.retain(|_, seen_at| *seen_at >= cutoff && *seen_at <= now);
+    let cutoff = now.saturating_sub(tolerance_seconds.saturating_mul(2));
+    nonces.retain(|_, request_timestamp| *request_timestamp >= cutoff);
 }
 
 #[cfg(test)]
@@ -143,22 +179,22 @@ mod tests {
         let store = PeerNonceStore::new(tmp.path(), 60);
         let now = chrono::Utc::now().timestamp();
         assert_eq!(
-            store.record_at("old", now - 61).unwrap(),
+            store.record_at("old", now - 121, now).unwrap(),
             NonceRecordOutcome::Recorded
         );
         assert_eq!(
-            store.record_at("live", now).unwrap(),
+            store.record_at("live", now, now).unwrap(),
             NonceRecordOutcome::Recorded
         );
         drop(store);
 
         let store = PeerNonceStore::new(tmp.path(), 60);
         assert_eq!(
-            store.record_at("live", now).unwrap(),
+            store.record_at("live", now, now).unwrap(),
             NonceRecordOutcome::Replay
         );
         assert_eq!(
-            store.record_at("old", now + 1).unwrap(),
+            store.record_at("old", now + 1, now + 1).unwrap(),
             NonceRecordOutcome::Recorded
         );
         let persisted: PersistedNonces = serde_json::from_slice(
@@ -173,6 +209,49 @@ mod tests {
         assert_eq!(persisted.nonces.get("old"), Some(&(now + 1)));
     }
 
+    #[test]
+    fn nonce_is_kept_for_twice_the_tolerance_after_request_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PeerNonceStore::new(tmp.path(), 60);
+        let request_ts = 10_000;
+        assert_eq!(
+            store.record_at("n", request_ts, request_ts - 60).unwrap(),
+            NonceRecordOutcome::Recorded
+        );
+        assert_eq!(
+            store
+                .record_at("other", request_ts, request_ts + 60)
+                .unwrap(),
+            NonceRecordOutcome::Recorded
+        );
+        assert_eq!(
+            store.record_at("n", request_ts, request_ts + 60).unwrap(),
+            NonceRecordOutcome::Replay
+        );
+        assert_eq!(
+            store.record_at("n", request_ts, request_ts + 120).unwrap(),
+            NonceRecordOutcome::Replay
+        );
+    }
+
+    #[test]
+    fn backward_clock_step_does_not_prune_nonces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PeerNonceStore::new(tmp.path(), 60);
+        assert_eq!(
+            store.record_at("n", 10_000, 10_000).unwrap(),
+            NonceRecordOutcome::Recorded
+        );
+        assert_eq!(
+            store.record_at("x", 9_000, 9_000).unwrap(),
+            NonceRecordOutcome::Recorded
+        );
+        assert_eq!(
+            store.record_at("n", 10_000, 10_000).unwrap(),
+            NonceRecordOutcome::Replay
+        );
+    }
+
     #[cfg(feature = "failpoints")]
     #[test]
     fn failed_persistence_does_not_record_nonce() {
@@ -183,10 +262,10 @@ mod tests {
             "peer-nonce:snapshot-write",
             myfsio_storage::failpoints::FailAction::Error(std::io::ErrorKind::StorageFull),
         );
-        assert!(store.record_at("nonce", 1_000).is_err());
+        assert!(store.record_at("nonce", 1_000, 1_000).is_err());
         myfsio_storage::failpoints::clear(tmp.path(), "peer-nonce:snapshot-write");
         assert_eq!(
-            store.record_at("nonce", 1_000).unwrap(),
+            store.record_at("nonce", 1_000, 1_000).unwrap(),
             NonceRecordOutcome::Recorded
         );
     }

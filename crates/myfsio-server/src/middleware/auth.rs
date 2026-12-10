@@ -1050,6 +1050,9 @@ pub async fn ui_authorize(
     s3_action: Option<&str>,
     object_key: Option<&str>,
 ) -> Result<(), String> {
+    if principal.is_peer() {
+        return Err("Access denied".to_string());
+    }
     let ctx = RequestContext::for_principal(Some(principal));
     authorize_action(
         state,
@@ -1071,6 +1074,9 @@ pub async fn ui_authorize_list(
     bucket: &str,
     prefix: &str,
 ) -> Result<(), String> {
+    if principal.is_peer() {
+        return Err("Access denied".to_string());
+    }
     let mut ctx = RequestContext::for_principal(Some(principal));
     ctx.set("s3:prefix", prefix.to_string());
     let iam_decision = state.iam.decide_with_context(
@@ -1119,6 +1125,9 @@ pub async fn ui_authorize_list(
 }
 
 pub async fn ui_can_see_bucket(state: &AppState, principal: &Principal, bucket: &str) -> bool {
+    if principal.is_peer() {
+        return false;
+    }
     let ctx = RequestContext::for_principal(Some(principal));
     can_see_bucket_with_context(state, principal, bucket, &ctx).await
 }
@@ -2372,7 +2381,7 @@ fn enforce_peer_freshness_and_nonce(
     {
         return Some(err);
     }
-    match NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ") {
+    let request_timestamp = match NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ") {
         Ok(request_time) => {
             if request_time.and_utc() < state.boot_time_utc {
                 return Some(S3Error::new(
@@ -2380,6 +2389,7 @@ fn enforce_peer_freshness_and_nonce(
                     "Peer request timestamp predates server start; re-sign and retry",
                 ));
             }
+            request_time.and_utc().timestamp()
         }
         Err(_) => {
             return Some(S3Error::new(
@@ -2387,7 +2397,7 @@ fn enforce_peer_freshness_and_nonce(
                 "Malformed request timestamp",
             ));
         }
-    }
+    };
     let key = format!("{}:{}", principal.access_key, signature);
     if state.peer_request_nonces.lock().get(&key).is_some() {
         return Some(S3Error::new(
@@ -2395,7 +2405,7 @@ fn enforce_peer_freshness_and_nonce(
             "Peer request signature replay detected",
         ));
     }
-    match state.peer_nonce_store.record(&key) {
+    match state.peer_nonce_store.record(&key, request_timestamp) {
         Ok(NonceRecordOutcome::Recorded) => {
             state.peer_request_nonces.lock().put(key, Instant::now());
             None
