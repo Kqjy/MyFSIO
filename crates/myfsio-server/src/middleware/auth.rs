@@ -604,6 +604,7 @@ pub async fn auth_layer(State(state): State<AppState>, mut req: Request, next: N
                     &auth_path,
                     &query,
                     copy_source.as_deref(),
+                    req.headers(),
                     &ctx,
                 )
                 .await
@@ -621,6 +622,7 @@ pub async fn auth_layer(State(state): State<AppState>, mut req: Request, next: N
                     &auth_path,
                     &query,
                     copy_source.as_deref(),
+                    req.headers(),
                     &ctx,
                 )
                 .await
@@ -827,6 +829,7 @@ async fn authorize_request(
     path: &str,
     query: &str,
     copy_source: Option<&str>,
+    headers: &HeaderMap,
     ctx: &RequestContext,
 ) -> Result<(), S3Error> {
     if path == "/myfsio/health" {
@@ -927,6 +930,41 @@ async fn authorize_request(
         Ok(value) => value,
         Err(selectors) => return Err(crate::handlers::ambiguous_subresource_error(&selectors)),
     };
+    let writes_object_lock_headers = match object_subresource {
+        None => *method == Method::PUT,
+        Some(crate::handlers::ObjectSubresource::Uploads) => *method == Method::POST,
+        _ => false,
+    };
+    if writes_object_lock_headers {
+        if headers.contains_key("x-amz-object-lock-mode")
+            || headers.contains_key("x-amz-object-lock-retain-until-date")
+        {
+            authorize_action(
+                state,
+                principal,
+                bucket,
+                "object_lock",
+                Some("s3:PutObjectRetention"),
+                Some(&object_key),
+                Some(true),
+                ctx,
+            )
+            .await?;
+        }
+        if headers.contains_key("x-amz-object-lock-legal-hold") {
+            authorize_action(
+                state,
+                principal,
+                bucket,
+                "object_lock",
+                Some("s3:PutObjectLegalHold"),
+                Some(&object_key),
+                Some(true),
+                ctx,
+            )
+            .await?;
+        }
+    }
     let copy_eligible = matches!(
         object_subresource,
         None | Some(crate::handlers::ObjectSubresource::UploadId)

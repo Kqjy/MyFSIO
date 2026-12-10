@@ -3253,6 +3253,27 @@ pub async fn update_bucket_versioning(
         return resp;
     }
     let enabled = form.state.eq_ignore_ascii_case("enable");
+    if !enabled {
+        match state.storage.get_bucket_config(&bucket_name).await {
+            Ok(config) if config.object_lock.is_some() => {
+                return (
+                    StatusCode::CONFLICT,
+                    axum::Json(json!({
+                        "error": "Versioning cannot be suspended on a bucket with Object Lock enabled",
+                    })),
+                )
+                    .into_response();
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    }
     match state.storage.set_versioning(&bucket_name, enabled).await {
         Ok(()) => axum::Json(json!({
             "ok": true,

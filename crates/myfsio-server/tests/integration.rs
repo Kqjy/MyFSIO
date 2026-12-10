@@ -21120,6 +21120,16 @@ async fn test_object_lock_cannot_be_removed_or_versioning_suspended() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("InvalidBucketState"), "{}", body);
 
     let resp = app
         .clone()
@@ -21158,8 +21168,16 @@ async fn test_versioned_lock_bucket_allows_new_versions_and_delete_markers() {
     };
     let resp = app.clone().oneshot(put_held("a.txt")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    let held_a = resp.headers()["x-amz-version-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
     let resp = app.clone().oneshot(put_held("b.txt")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    let held_b = resp.headers()["x-amz-version-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
 
     let resp = app
         .clone()
@@ -21224,6 +21242,187 @@ async fn test_versioned_lock_bucket_allows_new_versions_and_delete_markers() {
     )
     .unwrap();
     assert_eq!(body.matches("<Version>").count(), 3, "{}", body);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/lock-ver/b.txt")
+                .header("x-access-key", TEST_ACCESS_KEY)
+                .header("x-secret-key", TEST_SECRET_KEY)
+                .header(
+                    "x-amz-copy-source",
+                    format!("/lock-ver/a.txt?versionId={}", held_a),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::DELETE,
+            &format!("/lock-ver/a.txt?versionId={}", held_a),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::POST,
+            "/lock-ver?delete",
+            Body::from(format!(
+                "<Delete><Object><Key>b.txt</Key><VersionId>{}</VersionId></Object></Delete>",
+                held_b
+            )),
+        ))
+        .await
+        .unwrap();
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("AccessDenied"), "{}", body);
+    assert!(!body.contains("<Deleted>"), "{}", body);
+}
+
+#[tokio::test]
+async fn test_object_lock_write_headers_require_lock_permissions() {
+    let user = |id: &str, key: &str, actions: serde_json::Value| {
+        serde_json::json!({
+            "user_id": id,
+            "display_name": id,
+            "enabled": true,
+            "access_keys": [{"access_key": key, "secret_key": format!("{}-secret", key), "status": "active"}],
+            "policies": [{"bucket": "lock-authz", "actions": actions, "prefix": "*"}]
+        })
+    };
+    let (app, _tmp) = test_app_with_iam(serde_json::json!({
+        "version": 2,
+        "users": [
+            {
+                "user_id": "u-admin",
+                "display_name": "admin",
+                "enabled": true,
+                "access_keys": [{"access_key": TEST_ACCESS_KEY, "secret_key": TEST_SECRET_KEY, "status": "active"}],
+                "policies": [{"bucket": "*", "actions": ["*"], "prefix": "*"}]
+            },
+            user("u-writer", "WRITER_KEY", serde_json::json!(["s3:PutObject", "s3:GetObject"])),
+            user("u-locker", "LOCKER_KEY", serde_json::json!([
+                "s3:PutObject", "s3:GetObject", "s3:PutObjectRetention", "s3:PutObjectLegalHold"
+            ])),
+        ]
+    }));
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/lock-authz", Body::empty()))
+        .await
+        .unwrap();
+    enable_versioning(&app, "lock-authz").await;
+    assert_eq!(
+        put_object_lock_config(&app, "lock-authz", DEFAULT_LOCK_XML).await,
+        StatusCode::OK
+    );
+    let resp = app
+        .clone()
+        .oneshot(signed_request(
+            Method::PUT,
+            "/lock-authz/src.txt",
+            Body::from("src"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let retention: &[(&str, &str)] = &[
+        ("x-amz-object-lock-mode", "COMPLIANCE"),
+        (
+            "x-amz-object-lock-retain-until-date",
+            "2099-01-01T00:00:00Z",
+        ),
+    ];
+    let legal_hold: &[(&str, &str)] = &[("x-amz-object-lock-legal-hold", "ON")];
+    let copy: &[(&str, &str)] = &[("x-amz-copy-source", "/lock-authz/src.txt")];
+
+    for lock_headers in [retention, legal_hold] {
+        for (method, uri, extra) in [
+            (Method::PUT, "/lock-authz/put.txt", &[][..]),
+            (Method::PUT, "/lock-authz/copy.txt", copy),
+            (Method::POST, "/lock-authz/mpu.txt?uploads", &[][..]),
+        ] {
+            let headers: Vec<(&str, &str)> =
+                lock_headers.iter().chain(extra.iter()).copied().collect();
+            let resp = app
+                .clone()
+                .oneshot(request_as("WRITER_KEY", method.clone(), uri, &headers))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{} {}", method, uri);
+            let resp = app
+                .clone()
+                .oneshot(request_as("LOCKER_KEY", method.clone(), uri, &headers))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{} {}", method, uri);
+        }
+    }
+
+    let resp = app
+        .clone()
+        .oneshot(request_as(
+            "WRITER_KEY",
+            Method::PUT,
+            "/lock-authz/plain.txt",
+            &[],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_ui_cannot_suspend_versioning_on_object_lock_bucket() {
+    let (state, _tmp) = test_ui_state();
+    let bucket = "ui-lock";
+    state.storage.create_bucket(bucket).await.unwrap();
+    state.storage.set_versioning(bucket, true).await.unwrap();
+    let mut config = state.storage.get_bucket_config(bucket).await.unwrap();
+    config.object_lock = Some(serde_json::json!({ "enabled": true }));
+    state
+        .storage
+        .set_bucket_config(bucket, &config)
+        .await
+        .unwrap();
+
+    let (session_id, csrf) = authenticated_ui_session(&state);
+    let app = myfsio_server::create_ui_router(state.clone());
+    let resp = app
+        .clone()
+        .oneshot(ui_form_request(
+            Method::POST,
+            &format!("/ui/buckets/{}/versioning", bucket),
+            &session_id,
+            &csrf,
+            "state=suspend",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(matches!(
+        state.storage.get_versioning_status(bucket).await,
+        Ok(myfsio_common::types::VersioningStatus::Enabled)
+    ));
 }
 
 #[tokio::test]

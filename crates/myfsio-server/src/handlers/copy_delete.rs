@@ -582,6 +582,10 @@ pub(super) async fn delete_objects_handler(
 
     use futures::stream::{self, StreamExt};
 
+    let versioning_enabled = matches!(
+        state.storage.get_versioning_status(bucket).await,
+        Ok(myfsio_common::types::VersioningStatus::Enabled)
+    );
     let results: Vec<(
         String,
         Option<String>,
@@ -653,13 +657,7 @@ pub(super) async fn delete_objects_handler(
                             Err(err) => Err(to_err(err)),
                         }
                     }
-                    None if matches!(
-                        state.storage.get_versioning_status(&bucket).await,
-                        Ok(myfsio_common::types::VersioningStatus::Enabled)
-                    ) =>
-                    {
-                        Ok(())
-                    }
+                    None if versioning_enabled => Ok(()),
                     None => match state.storage.head_object(&bucket, &obj.key).await {
                         Ok(meta) => run_can_delete(&meta.internal_metadata),
                         Err(myfsio_storage::error::StorageError::ObjectCorrupted { .. }) => {

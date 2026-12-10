@@ -290,10 +290,18 @@ pub(super) fn insert_object_lock_metadata(
     headers: &HeaderMap,
     metadata: &mut HashMap<String, String>,
 ) -> Result<(), Response> {
-    if let Some(value) = headers
-        .get("x-amz-object-lock-legal-hold")
-        .and_then(|v| v.to_str().ok())
-    {
+    let header_text = |name: &str| -> Result<Option<&str>, Response> {
+        match headers.get(name) {
+            None => Ok(None),
+            Some(value) => value.to_str().map(Some).map_err(|_| {
+                s3_error_response(S3Error::new(
+                    S3ErrorCode::InvalidArgument,
+                    format!("Invalid {}", name),
+                ))
+            }),
+        }
+    };
+    if let Some(value) = header_text("x-amz-object-lock-legal-hold")? {
         let enabled = if value.eq_ignore_ascii_case("ON") {
             true
         } else if value.eq_ignore_ascii_case("OFF") {
@@ -307,12 +315,8 @@ pub(super) fn insert_object_lock_metadata(
         object_lock::set_legal_hold(metadata, enabled);
     }
 
-    let retention_mode = headers
-        .get("x-amz-object-lock-mode")
-        .and_then(|v| v.to_str().ok());
-    let retain_until = headers
-        .get("x-amz-object-lock-retain-until-date")
-        .and_then(|v| v.to_str().ok());
+    let retention_mode = header_text("x-amz-object-lock-mode")?;
+    let retain_until = header_text("x-amz-object-lock-retain-until-date")?;
     if retention_mode.is_some() != retain_until.is_some() {
         return Err(s3_error_response(S3Error::new(
             S3ErrorCode::InvalidArgument,
