@@ -117,21 +117,33 @@ fn project_record(
     let mut projected_bytes = 0usize;
     for item in &plan.projection {
         match item {
-            ProjItem::Wildcard => fields.extend(record.fields()),
+            ProjItem::Wildcard => {
+                for (name, value) in record.fields() {
+                    add_projected_bytes(&mut projected_bytes, &name, &value)?;
+                    fields.push((name, value));
+                }
+            }
             ProjItem::Expr { expr, name } => {
                 let value = eval(expr, record, agg_results)?;
-                projected_bytes += name.len() + approx_value_bytes(&value);
-                if projected_bytes > MAX_PROJECTED_ROW_BYTES {
-                    return Err(format!(
-                        "Projected record exceeds {} bytes",
-                        MAX_PROJECTED_ROW_BYTES
-                    ));
-                }
+                add_projected_bytes(&mut projected_bytes, name, &value)?;
                 fields.push((name.clone(), value));
             }
         }
     }
     Ok(fields)
+}
+
+fn add_projected_bytes(total: &mut usize, name: &str, value: &Value) -> Result<(), String> {
+    *total = total
+        .saturating_add(name.len())
+        .saturating_add(approx_value_bytes(value));
+    if *total > MAX_PROJECTED_ROW_BYTES {
+        return Err(format!(
+            "Projected record exceeds {} bytes",
+            MAX_PROJECTED_ROW_BYTES
+        ));
+    }
+    Ok(())
 }
 
 fn flush_full_chunks(
@@ -290,6 +302,17 @@ mod tests {
         let sql = format!("SELECT {} FROM s3object", columns);
         let err = run_csv(&sql, &data, "USE", csv_output()).unwrap_err();
         assert!(err.contains("Projected record"), "{}", err);
+    }
+
+    #[test]
+    fn repeated_wildcard_projection_is_capped() {
+        let field = "x".repeat(1024 * 1024);
+        let data = format!("a\n{}\n", field);
+        let stars = vec!["*"; 40].join(", ");
+        let sql = format!("SELECT {} FROM s3object", stars);
+        let err = run_csv(&sql, &data, "USE", csv_output()).unwrap_err();
+        assert!(err.contains("Projected record"), "{}", err);
+        assert!(run_csv("SELECT *, * FROM s3object", &data, "USE", csv_output()).is_ok());
     }
 
     #[test]
