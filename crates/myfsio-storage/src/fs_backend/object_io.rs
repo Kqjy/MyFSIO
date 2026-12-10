@@ -684,6 +684,10 @@ impl FsStorageBackend {
         let lock_dir = self.system_bucket_root(bucket_name).join("locks");
         std::fs::create_dir_all(&lock_dir).map_err(StorageError::Io)?;
 
+        if versioning_status.is_active() {
+            self.ensure_versioned_key_available(bucket_name, key)?;
+        }
+
         let mut release_old_segments: Option<String> = None;
         let mut version_mutations = Vec::new();
         let mut archived_version_id: Option<String> = None;

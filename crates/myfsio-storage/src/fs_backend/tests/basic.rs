@@ -1132,3 +1132,92 @@ fn meta_index_locks_stay_bounded() {
     }
     assert!(backend.meta_index_locks.len() <= LOCK_MAP_PRUNE_THRESHOLD);
 }
+
+#[tokio::test]
+async fn versioned_directory_marker_key_cannot_share_history_with_plain_key() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("vers-bucket").await.unwrap();
+    backend.set_versioning("vers-bucket", true).await.unwrap();
+
+    for body in [b"one".to_vec(), b"two".to_vec()] {
+        let data: AsyncReadStream = Box::pin(std::io::Cursor::new(body));
+        backend
+            .put_object("vers-bucket", "foo", data, None)
+            .await
+            .unwrap();
+    }
+
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(Vec::new()));
+    let err = backend
+        .put_object("vers-bucket", "foo/", data, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::InvalidObjectKey(_)));
+    assert!(backend.delete_object("vers-bucket", "foo/").await.is_err());
+
+    let versions = backend
+        .list_object_versions("vers-bucket", "foo")
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 1);
+    assert!(versions.iter().all(|v| v.key == "foo"));
+}
+
+#[tokio::test]
+async fn legacy_shared_version_dir_is_filtered_by_exact_key() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("vers-bucket").await.unwrap();
+    backend.set_versioning("vers-bucket", true).await.unwrap();
+
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(b"plain".to_vec()));
+    backend
+        .put_object("vers-bucket", "foo", data, None)
+        .await
+        .unwrap();
+
+    let version_dir = backend.version_dir("vers-bucket", "foo");
+    std::fs::create_dir_all(&version_dir).unwrap();
+    let foreign_id = "20200101T000000000000Z-deadbeef";
+    std::fs::write(
+        version_dir.join(format!("{}.json", foreign_id)),
+        serde_json::json!({
+            "version_id": foreign_id,
+            "key": "foo/",
+            "size": 3,
+            "archived_at": "2020-01-01T00:00:00+00:00",
+            "etag": "x",
+            "metadata": {},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(version_dir.join(format!("{}.bin", foreign_id)), b"dir").unwrap();
+    let marker_path = backend.delete_marker_path("vers-bucket", "foo/");
+    std::fs::create_dir_all(marker_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &marker_path,
+        serde_json::json!({
+            "version_id": "20200101T000000000001Z-cafebabe",
+            "key": "foo/",
+            "last_modified": "2020-01-01T00:00:00+00:00",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    assert!(backend
+        .read_delete_marker_sync("vers-bucket", "foo")
+        .is_none());
+    assert!(backend
+        .read_delete_marker_sync("vers-bucket", "foo/")
+        .is_some());
+    let versions = backend
+        .list_object_versions("vers-bucket", "foo")
+        .await
+        .unwrap();
+    assert!(versions.iter().all(|v| v.key == "foo"));
+    assert!(backend
+        .get_object_version("vers-bucket", "foo", foreign_id)
+        .await
+        .is_err());
+}

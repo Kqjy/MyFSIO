@@ -18,6 +18,73 @@ impl FsStorageBackend {
             .join(format!("{}.json", trimmed))
     }
 
+    pub(super) fn version_record_matches_key(record: &Value, key: &str) -> bool {
+        match record.get("key").and_then(Value::as_str) {
+            Some(record_key) => record_key == key,
+            None => true,
+        }
+    }
+
+    fn version_slot_collision(&self, bucket_name: &str, key: &str) -> Option<String> {
+        let marker_path = self.delete_marker_path(bucket_name, key);
+        if let Ok(content) = std::fs::read_to_string(&marker_path) {
+            if let Ok(record) = serde_json::from_str::<Value>(&content) {
+                if !Self::version_record_matches_key(&record, key) {
+                    return record
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+            }
+        }
+        let entries = std::fs::read_dir(self.version_dir(bucket_name, key)).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<Value>(&content) else {
+                continue;
+            };
+            if !Self::version_record_matches_key(&record, key) {
+                return record
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+        }
+        None
+    }
+
+    pub(super) fn ensure_no_version_slot_collision(
+        &self,
+        bucket_name: &str,
+        key: &str,
+    ) -> std::io::Result<()> {
+        match self.version_slot_collision(bucket_name, key) {
+            Some(other) => Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "version history of key {:?} shares storage with existing key {:?}",
+                    key, other
+                ),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn ensure_versioned_key_available(
+        &self,
+        bucket_name: &str,
+        key: &str,
+    ) -> StorageResult<()> {
+        self.ensure_no_version_slot_collision(bucket_name, key)
+            .map_err(|error| StorageError::InvalidObjectKey(error.to_string()))
+    }
+
     pub(super) fn read_delete_marker_sync(
         &self,
         bucket_name: &str,
@@ -29,6 +96,9 @@ impl FsStorageBackend {
         }
         let content = std::fs::read_to_string(&path).ok()?;
         let record: Value = serde_json::from_str(&content).ok()?;
+        if !Self::version_record_matches_key(&record, key) {
+            return None;
+        }
         let version_id = record
             .get("version_id")
             .and_then(Value::as_str)?
@@ -43,6 +113,9 @@ impl FsStorageBackend {
     }
 
     pub(super) fn clear_delete_marker_sync(&self, bucket_name: &str, key: &str) {
+        if self.read_delete_marker_sync(bucket_name, key).is_none() {
+            return;
+        }
         let path = self.delete_marker_path(bucket_name, key);
         if path.exists() {
             let _ = std::fs::remove_file(&path);
@@ -71,6 +144,7 @@ impl FsStorageBackend {
         #[cfg(any(test, feature = "failpoints"))]
         crate::failpoints::hit(&self.root, "version:archive-write")?;
 
+        self.ensure_no_version_slot_collision(bucket_name, key)?;
         let version_dir = self.version_dir(bucket_name, key);
         std::fs::create_dir_all(&version_dir)?;
 
@@ -201,6 +275,9 @@ impl FsStorageBackend {
             let Ok(record) = serde_json::from_str::<Value>(&content) else {
                 continue;
             };
+            if !Self::version_record_matches_key(&record, key) {
+                continue;
+            }
             if record
                 .get("is_delete_marker")
                 .and_then(Value::as_bool)
@@ -282,6 +359,7 @@ impl FsStorageBackend {
     ) -> std::io::Result<String> {
         #[cfg(any(test, feature = "failpoints"))]
         crate::failpoints::hit(&self.root, "delete:marker-write")?;
+        self.ensure_no_version_slot_collision(bucket_name, key)?;
         let version_dir = self.version_dir(bucket_name, key);
         std::fs::create_dir_all(&version_dir)?;
         let now = Utc::now();
@@ -307,6 +385,7 @@ impl FsStorageBackend {
         }
         let marker_record = serde_json::json!({
             "version_id": version_id,
+            "key": key,
             "last_modified": now.to_rfc3339(),
         });
         Self::atomic_write_json_sync(&marker_path, &marker_record, true)?;
@@ -429,6 +508,13 @@ impl FsStorageBackend {
 
         let content = std::fs::read_to_string(&manifest_path).map_err(StorageError::Io)?;
         let record = serde_json::from_str::<Value>(&content).map_err(StorageError::Json)?;
+        if !Self::version_record_matches_key(&record, key) {
+            return Err(StorageError::VersionNotFound {
+                bucket: bucket_name.to_string(),
+                key: key.to_string(),
+                version_id: version_id.to_string(),
+            });
+        }
         let is_delete_marker = record
             .get("is_delete_marker")
             .and_then(Value::as_bool)

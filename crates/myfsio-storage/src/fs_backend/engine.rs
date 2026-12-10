@@ -616,6 +616,7 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             }
 
             if versioning_status.is_active() {
+                self.ensure_versioned_key_available(bucket, key)?;
                 let mut version_mutations = Vec::new();
                 if path.exists() {
                     let existing_meta = self.read_metadata_sync(bucket, key);
@@ -1698,6 +1699,9 @@ impl crate::traits::StorageEngine for FsStorageBackend {
                 }
                 if let Ok(content) = std::fs::read_to_string(entry.path()) {
                     if let Ok(record) = serde_json::from_str::<Value>(&content) {
+                        if !Self::version_record_matches_key(&record, key) {
+                            continue;
+                        }
                         versions.push(self.version_info_from_record(key, &record));
                     }
                 }
