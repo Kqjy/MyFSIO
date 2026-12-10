@@ -686,6 +686,18 @@ impl FsStorageBackend {
 
     fn convert_file_to_key_dir_sync(&self, next: &Path) -> std::io::Result<()> {
         const MAX_ATTEMPTS: usize = 8;
+        let relative = next
+            .strip_prefix(&self.root)
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} is outside the storage root", next.display()),
+                )
+            })?
+            .to_string_lossy()
+            .into_owned();
+        let _parent_guard = next.parent().map(|p| self.directory_publish_guard(p));
+        let _target_guard = self.directory_publish_guard(next);
         for _ in 0..MAX_ATTEMPTS {
             match Self::stat_settled_entry_sync(next)? {
                 Some(meta) if meta.file_type().is_file() => {}
@@ -694,7 +706,7 @@ impl FsStorageBackend {
             let tmp_dir = self.tmp_dir();
             std::fs::create_dir_all(&tmp_dir)?;
             let (staged, intent) = self.keydata_convert_paths();
-            let record = serde_json::json!({ "target": next.to_string_lossy() });
+            let record = serde_json::json!({ "relative": relative });
             Self::atomic_write_json_sync(&intent, &record, true)?;
             if let Err(err) = std::fs::rename(next, &staged) {
                 let _ = std::fs::remove_file(&intent);
@@ -708,7 +720,8 @@ impl FsStorageBackend {
                 Self::fsync_dir(parent)?;
             }
             let outcome = self.settle_keydata_convert_sync(&staged, next);
-            if outcome.is_ok() {
+            if !staged.exists() {
+                Self::fsync_dir_best_effort(&tmp_dir);
                 let _ = std::fs::remove_file(&intent);
                 Self::fsync_dir_best_effort(&tmp_dir);
             }
@@ -731,12 +744,31 @@ impl FsStorageBackend {
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
+            Err(err) => {
+                if Self::link_no_clobber_sync(staged, target)? {
+                    Self::safe_unlink(staged)?;
+                }
+                return Err(err);
+            }
         }
+        Self::restore_keydata_sync(staged, target)
+    }
+
+    fn restore_keydata_sync(staged: &Path, target: &Path) -> std::io::Result<()> {
         if target.is_dir() {
-            Self::link_no_clobber_sync(staged, &target.join(KEY_DATA_MARKER_FILE))?;
+            let marker = target.join(KEY_DATA_MARKER_FILE);
+            if Self::link_no_clobber_sync(staged, &marker)? || marker.is_file() {
+                return Self::safe_unlink(staged);
+            }
         }
-        Self::safe_unlink(staged)
+        if Self::link_no_clobber_sync(staged, target)? || target.is_file() {
+            return Self::safe_unlink(staged);
+        }
+        Err(std::io::Error::other(format!(
+            "could not restore converted key data for {}; it is kept at {}",
+            target.display(),
+            staged.display()
+        )))
     }
 
     pub(super) fn recover_keydata_converts_sync(&self) -> std::io::Result<usize> {
@@ -746,50 +778,79 @@ impl FsStorageBackend {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(err) => return Err(err),
         };
+        let full_suffix = format!(
+            "{}{}",
+            KEYDATA_CONVERT_SUFFIX, KEYDATA_CONVERT_INTENT_SUFFIX
+        );
         let mut recovered = 0;
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(base) = name.strip_suffix(KEYDATA_CONVERT_INTENT_SUFFIX) else {
+            if !name.ends_with(&full_suffix) {
                 continue;
-            };
+            }
+            let base = &name[..name.len() - KEYDATA_CONVERT_INTENT_SUFFIX.len()];
             let intent = entry.path();
             let staged = tmp_dir.join(base);
             if staged.exists() {
-                let raw = std::fs::read(&intent)?;
-                let record: Value = serde_json::from_slice(&raw)
-                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-                let target = record
-                    .get("target")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from)
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("key directory conversion intent {} has no target", name),
-                        )
-                    })?;
-                if !target.starts_with(&self.root) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "key directory conversion intent {} escapes the storage root",
-                            name
-                        ),
-                    ));
-                }
-                if target.is_dir() {
-                    Self::link_no_clobber_sync(&staged, &target.join(KEY_DATA_MARKER_FILE))?;
+                if let Some(target) = self.keydata_convert_target(&intent)? {
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    Self::restore_keydata_sync(&staged, &target)?;
+                    recovered += 1;
                 } else {
-                    Self::link_no_clobber_sync(&staged, &target)?;
+                    tracing::warn!(
+                        staged = %staged.display(),
+                        "discarding key directory conversion data whose bucket no longer exists"
+                    );
+                    Self::safe_unlink(&staged)?;
                 }
-                Self::safe_unlink(&staged)?;
-                recovered += 1;
+                Self::fsync_dir(&tmp_dir)?;
             }
             std::fs::remove_file(&intent)?;
         }
         Self::fsync_dir_best_effort(&tmp_dir);
         Ok(recovered)
+    }
+
+    fn keydata_convert_target(&self, intent: &Path) -> std::io::Result<Option<PathBuf>> {
+        let invalid = |reason: &str| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "key directory conversion intent {}: {}",
+                    intent.display(),
+                    reason
+                ),
+            )
+        };
+        let raw = std::fs::read(intent)?;
+        let record: Value = serde_json::from_slice(&raw).map_err(|_| invalid("not valid JSON"))?;
+        let relative = record
+            .get("relative")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .ok_or_else(|| invalid("no target recorded"))?;
+        let mut components = relative.components();
+        let Some(std::path::Component::Normal(bucket)) = components.next() else {
+            return Err(invalid("target has no bucket"));
+        };
+        if components.clone().next().is_none()
+            || relative
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(invalid("target is not inside a bucket"));
+        }
+        let target = self.root.join(&relative);
+        if !path_is_within(&target, &self.root) {
+            return Err(invalid("target escapes the storage root"));
+        }
+        if !self.root.join(bucket).is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(target))
     }
 
     fn validate_key(&self, object_key: &str) -> StorageResult<()> {
@@ -934,13 +995,39 @@ impl FsStorageBackend {
         Ok(())
     }
 
-    fn get_object_lock(&self, bucket: &str, key: &str) -> &RwLock<()> {
+    fn object_lock_stripe_index(&self, bucket: &str, encoded_key: &str) -> usize {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         bucket.hash(&mut h);
-        fs_encode_key(key).trim_end_matches('/').hash(&mut h);
-        let idx = (h.finish() as usize) % self.object_lock_stripes.len();
+        encoded_key.hash(&mut h);
+        (h.finish() as usize) % self.object_lock_stripes.len()
+    }
+
+    fn get_object_lock(&self, bucket: &str, key: &str) -> &RwLock<()> {
+        let encoded = fs_encode_key(key);
+        let idx = self.object_lock_stripe_index(bucket, encoded.trim_end_matches('/'));
         &self.object_lock_stripes[idx]
+    }
+
+    pub(super) fn lock_object_and_ancestors_write(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Vec<parking_lot::RwLockWriteGuard<'_, ()>> {
+        let encoded = fs_encode_key(key);
+        let effective = encoded.trim_end_matches('/');
+        let mut indices = vec![self.object_lock_stripe_index(bucket, effective)];
+        for (pos, ch) in effective.char_indices() {
+            if ch == '/' && pos > 0 {
+                indices.push(self.object_lock_stripe_index(bucket, &effective[..pos]));
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+            .into_iter()
+            .map(|idx| self.object_lock_stripes[idx].write())
+            .collect()
     }
 
     pub fn lock_object_write(

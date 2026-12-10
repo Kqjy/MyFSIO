@@ -374,13 +374,14 @@ impl FsStorageBackend {
 
         self.ensure_writable_parents_sync(&self.bucket_path(bucket_name), key)?;
         let live_path = self.object_live_path(bucket_name, key);
+        let _parent_guard = live_path.parent().map(|p| self.directory_publish_guard(p));
         if let Some(parent) = live_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            Self::create_publish_dir_sync(parent)?;
         }
         if live_path.exists() {
             std::fs::remove_file(&live_path).ok();
         }
-        std::fs::rename(&data_path, &live_path)?;
+        self.publish_by_rename_sync(&data_path, &live_path)?;
 
         let mut meta: HashMap<String, String> = record
             .get("metadata")

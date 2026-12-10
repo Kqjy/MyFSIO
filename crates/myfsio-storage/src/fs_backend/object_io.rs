@@ -450,7 +450,7 @@ impl FsStorageBackend {
         let result = run_blocking(|| {
             let quota_lock = self.quota_lock_if_configured(bucket);
             let _quota_guard = quota_lock.as_ref().map(|lock| lock.lock());
-            let _guard = self.get_object_lock(bucket, key).write();
+            let _guard = self.lock_object_and_ancestors_write(bucket, key);
             self.finalize_put_sync(bucket, key, &tmp_path, etag, total_size, metadata, &options)
         });
 
@@ -486,7 +486,7 @@ impl FsStorageBackend {
         let result = run_blocking(|| {
             let quota_lock = self.quota_lock_if_configured(bucket);
             let _quota_guard = quota_lock.as_ref().map(|lock| lock.lock());
-            let _guard = self.get_object_lock(bucket, key).write();
+            let _guard = self.lock_object_and_ancestors_write(bucket, key);
             self.finalize_put_sync(
                 bucket,
                 key,

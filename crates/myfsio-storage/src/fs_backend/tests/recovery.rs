@@ -434,7 +434,7 @@ async fn recovery_restores_data_stranded_by_an_interrupted_conversion() {
     ));
     std::fs::write(
         &intent,
-        serde_json::json!({"target": parent.to_string_lossy()}).to_string(),
+        serde_json::json!({"relative": "conv-crash/a"}).to_string(),
     )
     .unwrap();
     std::fs::rename(&parent, &staged).unwrap();
@@ -444,7 +444,7 @@ async fn recovery_restores_data_stranded_by_an_interrupted_conversion() {
 
     std::fs::write(
         &intent,
-        serde_json::json!({"target": parent.to_string_lossy()}).to_string(),
+        serde_json::json!({"relative": "conv-crash/a"}).to_string(),
     )
     .unwrap();
     std::fs::rename(&parent, &staged).unwrap();
@@ -458,7 +458,7 @@ async fn recovery_restores_data_stranded_by_an_interrupted_conversion() {
 
     std::fs::write(
         &intent,
-        serde_json::json!({"target": parent.to_string_lossy()}).to_string(),
+        serde_json::json!({"relative": "conv-crash/a"}).to_string(),
     )
     .unwrap();
     std::fs::write(&staged, b"stale").unwrap();
@@ -468,4 +468,154 @@ async fn recovery_restores_data_stranded_by_an_interrupted_conversion() {
         b"parent"
     );
     assert!(!staged.exists() && !intent.exists());
+}
+
+#[tokio::test]
+async fn recovery_handles_missing_parents_deleted_buckets_and_foreign_intents() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("conv-edge").await.unwrap();
+    let tmp_dir = backend.tmp_dir();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let write_intent = |name: &str, relative: &str, data: &[u8]| {
+        std::fs::write(
+            tmp_dir.join(format!(
+                "{}{}{}",
+                name, KEYDATA_CONVERT_SUFFIX, KEYDATA_CONVERT_INTENT_SUFFIX
+            )),
+            serde_json::json!({"relative": relative}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join(format!("{}{}", name, KEYDATA_CONVERT_SUFFIX)),
+            data,
+        )
+        .unwrap();
+    };
+    write_intent("pruned", "conv-edge/x/y", b"deep");
+    write_intent("gone", "no-such-bucket/a", b"orphan");
+    let foreign = tmp_dir.join("other.intent");
+    std::fs::write(&foreign, b"not ours").unwrap();
+
+    backend.recover_staged_commits_sync().unwrap();
+
+    assert_eq!(
+        std::fs::read(backend.bucket_path("conv-edge").join("x").join("y")).unwrap(),
+        b"deep"
+    );
+    assert!(!backend.bucket_path("no-such-bucket").exists());
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"not ours");
+    let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .contains(KEYDATA_CONVERT_SUFFIX)
+        })
+        .collect();
+    assert!(leftovers.is_empty());
+
+    write_intent("escape", "conv-edge/../../etc", b"x");
+    assert!(backend.recover_staged_commits_sync().is_err());
+}
+
+async fn read_object_bytes(backend: &FsStorageBackend, bucket: &str, key: &str) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let (_, mut stream) = backend.get_object(bucket, key).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    buf
+}
+
+async fn put_bytes(backend: &FsStorageBackend, bucket: &str, key: &str, body: &[u8]) {
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(body.to_vec()));
+    backend.put_object(bucket, key, data, None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parent_conversion_races_with_parent_put_get_and_delete() {
+    let (_dir, backend) = create_test_backend();
+    let backend = std::sync::Arc::new(backend);
+    backend.create_bucket("conv-race").await.unwrap();
+    put_bytes(&backend, "conv-race", "a", b"parent").await;
+
+    let mut tasks = Vec::new();
+    for i in 0..24 {
+        let b = backend.clone();
+        tasks.push(tokio::spawn(async move {
+            let key = if i % 2 == 0 {
+                format!("a/b{}", i)
+            } else {
+                format!("a/b{}/c", i)
+            };
+            put_bytes(&b, "conv-race", &key, key.as_bytes()).await;
+        }));
+        let b = backend.clone();
+        tasks.push(tokio::spawn(async move {
+            put_bytes(&b, "conv-race", "a", b"parent").await;
+            assert_eq!(read_object_bytes(&b, "conv-race", "a").await, b"parent");
+        }));
+        let b = backend.clone();
+        tasks.push(tokio::spawn(async move {
+            b.head_object("conv-race", "a").await.unwrap();
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(
+        read_object_bytes(&backend, "conv-race", "a").await,
+        b"parent"
+    );
+    for i in 0..24 {
+        let key = if i % 2 == 0 {
+            format!("a/b{}", i)
+        } else {
+            format!("a/b{}/c", i)
+        };
+        assert_eq!(
+            read_object_bytes(&backend, "conv-race", &key).await,
+            key.as_bytes()
+        );
+    }
+
+    let deleter = {
+        let b = backend.clone();
+        tokio::spawn(async move { b.delete_object("conv-race", "a").await.unwrap() })
+    };
+    put_bytes(&backend, "conv-race", "a/z", b"z").await;
+    deleter.await.unwrap();
+    assert!(backend.head_object("conv-race", "a").await.is_err());
+    assert_eq!(read_object_bytes(&backend, "conv-race", "a/z").await, b"z");
+}
+
+#[tokio::test]
+async fn promoting_an_archived_child_converts_a_file_parent() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("conv-promote").await.unwrap();
+    backend.set_versioning("conv-promote", true).await.unwrap();
+    put_bytes(&backend, "conv-promote", "a/b", b"child").await;
+    let marker = backend.delete_object("conv-promote", "a/b").await.unwrap();
+    assert!(marker.is_delete_marker);
+    let a_dir = backend.bucket_path("conv-promote").join("a");
+    if a_dir.is_dir() && std::fs::read_dir(&a_dir).unwrap().next().is_none() {
+        std::fs::remove_dir(&a_dir).unwrap();
+    }
+    put_bytes(&backend, "conv-promote", "a", b"parent").await;
+    assert!(backend.bucket_path("conv-promote").join("a").is_file());
+
+    backend
+        .delete_object_version("conv-promote", "a/b", &marker.version_id.unwrap())
+        .await
+        .unwrap();
+
+    assert!(backend.bucket_path("conv-promote").join("a").is_dir());
+    assert_eq!(
+        read_object_bytes(&backend, "conv-promote", "a").await,
+        b"parent"
+    );
+    assert_eq!(
+        read_object_bytes(&backend, "conv-promote", "a/b").await,
+        b"child"
+    );
 }

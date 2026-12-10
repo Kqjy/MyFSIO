@@ -738,7 +738,7 @@ impl crate::traits::StorageEngine for FsStorageBackend {
         bypass_governance: bool,
     ) -> StorageResult<DeleteOutcome> {
         run_blocking(|| {
-            let _guard = self.get_object_lock(bucket, key).write();
+            let _guard = self.lock_object_and_ancestors_write(bucket, key);
             let bucket_path = self.require_bucket(bucket)?;
             self.validate_key(key)?;
             self.guard_versioned_key_casing(bucket, key)?;
@@ -1067,7 +1067,7 @@ impl crate::traits::StorageEngine for FsStorageBackend {
         let finalize = run_blocking(|| {
             let quota_lock = self.quota_lock_if_configured(dst_bucket);
             let _quota_guard = quota_lock.as_ref().map(|lock| lock.lock());
-            let _dst_guard = self.get_object_lock(dst_bucket, dst_key).write();
+            let _dst_guard = self.lock_object_and_ancestors_write(dst_bucket, dst_key);
             self.finalize_put_sync(
                 dst_bucket,
                 dst_key,
@@ -2152,7 +2152,7 @@ impl FsStorageBackend {
         let result = {
             let quota_lock = self.quota_lock_if_configured(bucket);
             let _quota_guard = quota_lock.as_ref().map(|lock| lock.lock());
-            let _guard = self.get_object_lock(bucket, &object_key).write();
+            let _guard = self.lock_object_and_ancestors_write(bucket, &object_key);
             self.finalize_put_sync(
                 bucket,
                 &object_key,

@@ -423,9 +423,8 @@ impl FsStorageBackend {
             let committed = {
                 let quota_lock = self.quota_lock_if_configured(&prepared.bucket);
                 let _quota_guard = quota_lock.as_ref().map(|lock| lock.lock());
-                let _object_guard = self
-                    .get_object_lock(&prepared.bucket, &prepared.object_key)
-                    .write();
+                let _object_guard =
+                    self.lock_object_and_ancestors_write(&prepared.bucket, &prepared.object_key);
                 self.finalize_put_sync(
                     &prepared.bucket,
                     &prepared.object_key,

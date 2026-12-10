@@ -878,6 +878,10 @@ mod tests {
         }
         let intent = tmp_dir.join("retained.sidecar-stage");
         std::fs::write(&intent, b"{}").unwrap();
+        let convert_data = tmp_dir.join(format!("held{}", KEYDATA_CONVERT_SUFFIX));
+        std::fs::write(&convert_data, b"parent bytes").unwrap();
+        let convert_intent = tmp_dir.join(format!("held{}.intent", KEYDATA_CONVERT_SUFFIX));
+        std::fs::write(&convert_intent, b"{}").unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
 
         let service = Arc::new(GcService::new(
@@ -897,6 +901,7 @@ mod tests {
             intent.exists(),
             "commit intents are recovery records owned by startup reconciliation, never GC"
         );
+        assert!(convert_data.exists() && convert_intent.exists());
     }
 
     fn write_segment_fixture(root: &std::path::Path, bucket: &str, segment_id: &str) -> PathBuf {
