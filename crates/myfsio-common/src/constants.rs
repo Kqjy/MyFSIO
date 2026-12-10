@@ -9,6 +9,8 @@ pub const INDEX_FILE: &str = "_index.json";
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DIR_MARKER_FILE: &str = ".__myfsio_dirobj__";
 pub const KEY_DATA_MARKER_FILE: &str = ".__myfsio_keydata__";
+pub const KEYDATA_CONVERT_SUFFIX: &str = ".keydata-convert";
+pub const KEYDATA_CONVERT_INTENT_SUFFIX: &str = ".intent";
 
 pub const INTERNAL_FOLDERS: &[&str] = &[".meta", ".versions", ".multipart"];
 

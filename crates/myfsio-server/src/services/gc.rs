@@ -1,4 +1,6 @@
-use myfsio_common::constants::{BUCKET_META_DIR, SYSTEM_BUCKETS_DIR, SYSTEM_ROOT};
+use myfsio_common::constants::{
+    BUCKET_META_DIR, KEYDATA_CONVERT_SUFFIX, SYSTEM_BUCKETS_DIR, SYSTEM_ROOT,
+};
 use myfsio_storage::fs_backend::META_KEY_QUARANTINE_PATH;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -243,10 +245,9 @@ impl GcService {
             match std::fs::read_dir(&tmp_dir) {
                 Ok(entries) => {
                     for entry in entries.flatten() {
-                        if entry
-                            .file_name()
-                            .to_string_lossy()
-                            .ends_with(".sidecar-stage")
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if name.ends_with(".sidecar-stage") || name.contains(KEYDATA_CONVERT_SUFFIX)
                         {
                             continue;
                         }

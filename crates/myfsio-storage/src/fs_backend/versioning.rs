@@ -372,6 +372,7 @@ impl FsStorageBackend {
             return Ok(None);
         }
 
+        self.ensure_writable_parents_sync(&self.bucket_path(bucket_name), key)?;
         let live_path = self.object_live_path(bucket_name, key);
         if let Some(parent) = live_path.parent() {
             std::fs::create_dir_all(parent)?;

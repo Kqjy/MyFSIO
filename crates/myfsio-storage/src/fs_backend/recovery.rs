@@ -56,6 +56,13 @@ impl FsStorageBackend {
 
     pub fn recover_staged_commits_sync(&self) -> std::io::Result<StagedCommitRecovery> {
         let mut summary = StagedCommitRecovery::default();
+        let converted = self.recover_keydata_converts_sync()?;
+        if converted > 0 {
+            tracing::warn!(
+                converted,
+                "restored object data left in tmp by an interrupted key directory conversion"
+            );
+        }
         let entries = match std::fs::read_dir(self.tmp_dir()) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(summary),

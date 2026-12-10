@@ -653,41 +653,143 @@ impl FsStorageBackend {
         } else {
             segments.len() - 1
         };
-        let tmp_dir = self.tmp_dir();
-        std::fs::create_dir_all(&tmp_dir)?;
         let mut current = bucket_root.to_path_buf();
         for seg in &segments[..intermediate_count] {
             let next = current.join(seg);
-            let meta = Self::stat_settled_entry_sync(&next)?;
-            if let Some(meta) = meta {
-                if meta.file_type().is_file() {
-                    let temp_path =
-                        tmp_dir.join(format!(".tmp_keydata_{}", Uuid::new_v4().simple()));
-                    match std::fs::rename(&next, &temp_path) {
-                        Ok(()) => {}
-                        Err(err) => {
-                            if next.is_dir() {
-                                current = next;
-                                continue;
-                            }
-                            return Err(err);
-                        }
-                    }
-                    if let Err(err) = std::fs::create_dir_all(&next) {
-                        let _ = std::fs::rename(&temp_path, &next);
-                        return Err(err);
-                    }
-                    let target = next.join(KEY_DATA_MARKER_FILE);
-                    if let Err(err) = std::fs::rename(&temp_path, &target) {
-                        let _ = std::fs::remove_dir(&next);
-                        let _ = std::fs::rename(&temp_path, &next);
-                        return Err(err);
-                    }
-                }
-            }
+            self.convert_file_to_key_dir_sync(&next)?;
             current = next;
         }
         Ok(())
+    }
+
+    fn keydata_convert_paths(&self) -> (PathBuf, PathBuf) {
+        let base = format!("{}{}", Uuid::new_v4().simple(), KEYDATA_CONVERT_SUFFIX);
+        let tmp_dir = self.tmp_dir();
+        (
+            tmp_dir.join(&base),
+            tmp_dir.join(format!("{}{}", base, KEYDATA_CONVERT_INTENT_SUFFIX)),
+        )
+    }
+
+    fn link_no_clobber_sync(source: &Path, target: &Path) -> std::io::Result<bool> {
+        match std::fs::hard_link(source, target) {
+            Ok(()) => {
+                if let Some(parent) = target.parent() {
+                    Self::fsync_dir(parent)?;
+                }
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn convert_file_to_key_dir_sync(&self, next: &Path) -> std::io::Result<()> {
+        const MAX_ATTEMPTS: usize = 8;
+        for _ in 0..MAX_ATTEMPTS {
+            match Self::stat_settled_entry_sync(next)? {
+                Some(meta) if meta.file_type().is_file() => {}
+                _ => return Ok(()),
+            }
+            let tmp_dir = self.tmp_dir();
+            std::fs::create_dir_all(&tmp_dir)?;
+            let (staged, intent) = self.keydata_convert_paths();
+            let record = serde_json::json!({ "target": next.to_string_lossy() });
+            Self::atomic_write_json_sync(&intent, &record, true)?;
+            if let Err(err) = std::fs::rename(next, &staged) {
+                let _ = std::fs::remove_file(&intent);
+                if err.kind() == std::io::ErrorKind::NotFound || next.is_dir() {
+                    continue;
+                }
+                return Err(err);
+            }
+            Self::fsync_dir(&tmp_dir)?;
+            if let Some(parent) = next.parent() {
+                Self::fsync_dir(parent)?;
+            }
+            let outcome = self.settle_keydata_convert_sync(&staged, next);
+            if outcome.is_ok() {
+                let _ = std::fs::remove_file(&intent);
+                Self::fsync_dir_best_effort(&tmp_dir);
+            }
+            outcome?;
+        }
+        match Self::stat_settled_entry_sync(next)? {
+            Some(meta) if meta.file_type().is_file() => Err(std::io::Error::other(format!(
+                "could not convert {} into a key directory: concurrent writes kept replacing it",
+                next.display()
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn settle_keydata_convert_sync(&self, staged: &Path, target: &Path) -> std::io::Result<()> {
+        match std::fs::create_dir(target) {
+            Ok(()) => {
+                if let Some(parent) = target.parent() {
+                    Self::fsync_dir(parent)?;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        if target.is_dir() {
+            Self::link_no_clobber_sync(staged, &target.join(KEY_DATA_MARKER_FILE))?;
+        }
+        Self::safe_unlink(staged)
+    }
+
+    pub(super) fn recover_keydata_converts_sync(&self) -> std::io::Result<usize> {
+        let tmp_dir = self.tmp_dir();
+        let entries = match std::fs::read_dir(&tmp_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        let mut recovered = 0;
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(base) = name.strip_suffix(KEYDATA_CONVERT_INTENT_SUFFIX) else {
+                continue;
+            };
+            let intent = entry.path();
+            let staged = tmp_dir.join(base);
+            if staged.exists() {
+                let raw = std::fs::read(&intent)?;
+                let record: Value = serde_json::from_slice(&raw)
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+                let target = record
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("key directory conversion intent {} has no target", name),
+                        )
+                    })?;
+                if !target.starts_with(&self.root) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "key directory conversion intent {} escapes the storage root",
+                            name
+                        ),
+                    ));
+                }
+                if target.is_dir() {
+                    Self::link_no_clobber_sync(&staged, &target.join(KEY_DATA_MARKER_FILE))?;
+                } else {
+                    Self::link_no_clobber_sync(&staged, &target)?;
+                }
+                Self::safe_unlink(&staged)?;
+                recovered += 1;
+            }
+            std::fs::remove_file(&intent)?;
+        }
+        Self::fsync_dir_best_effort(&tmp_dir);
+        Ok(recovered)
     }
 
     fn validate_key(&self, object_key: &str) -> StorageResult<()> {

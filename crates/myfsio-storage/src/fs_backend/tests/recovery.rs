@@ -392,3 +392,80 @@ async fn runtime_publish_failure_poisons_the_object_and_recovery_heals_it() {
         .unwrap();
     assert_eq!(staged_sidecar_count(&backend), 0);
 }
+
+#[tokio::test]
+async fn nested_put_converts_parent_file_and_leaves_no_conversion_state() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("conv").await.unwrap();
+    put_listing_object(&backend, "conv", "a", b"parent").await;
+    put_listing_object(&backend, "conv", "a/b", b"child").await;
+
+    let parent = backend.bucket_path("conv").join("a");
+    assert!(parent.is_dir());
+    assert_eq!(
+        std::fs::read(parent.join(KEY_DATA_MARKER_FILE)).unwrap(),
+        b"parent"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(backend.tmp_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .contains(KEYDATA_CONVERT_SUFFIX)
+        })
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[tokio::test]
+async fn recovery_restores_data_stranded_by_an_interrupted_conversion() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("conv-crash").await.unwrap();
+    let parent = backend.bucket_path("conv-crash").join("a");
+    std::fs::write(&parent, b"parent").unwrap();
+
+    let tmp_dir = backend.tmp_dir();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let staged = tmp_dir.join(format!("x{}", KEYDATA_CONVERT_SUFFIX));
+    let intent = tmp_dir.join(format!(
+        "x{}{}",
+        KEYDATA_CONVERT_SUFFIX, KEYDATA_CONVERT_INTENT_SUFFIX
+    ));
+    std::fs::write(
+        &intent,
+        serde_json::json!({"target": parent.to_string_lossy()}).to_string(),
+    )
+    .unwrap();
+    std::fs::rename(&parent, &staged).unwrap();
+    backend.recover_staged_commits_sync().unwrap();
+    assert_eq!(std::fs::read(&parent).unwrap(), b"parent");
+    assert!(!staged.exists() && !intent.exists());
+
+    std::fs::write(
+        &intent,
+        serde_json::json!({"target": parent.to_string_lossy()}).to_string(),
+    )
+    .unwrap();
+    std::fs::rename(&parent, &staged).unwrap();
+    std::fs::create_dir(&parent).unwrap();
+    backend.recover_staged_commits_sync().unwrap();
+    assert_eq!(
+        std::fs::read(parent.join(KEY_DATA_MARKER_FILE)).unwrap(),
+        b"parent"
+    );
+    assert!(!staged.exists() && !intent.exists());
+
+    std::fs::write(
+        &intent,
+        serde_json::json!({"target": parent.to_string_lossy()}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(&staged, b"stale").unwrap();
+    backend.recover_staged_commits_sync().unwrap();
+    assert_eq!(
+        std::fs::read(parent.join(KEY_DATA_MARKER_FILE)).unwrap(),
+        b"parent"
+    );
+    assert!(!staged.exists() && !intent.exists());
+}
