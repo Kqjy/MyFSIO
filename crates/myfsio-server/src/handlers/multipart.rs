@@ -970,7 +970,9 @@ pub(super) async fn upload_part_copy_handler(
         None => None,
     };
 
-    if myfsio_crypto::encryption::EncryptionMetadata::is_encrypted(&source_meta.internal_metadata) {
+    if myfsio_crypto::encryption::EncryptionMetadata::is_encrypted(&source_meta.internal_metadata)
+        || mpu_is_sse_c(&source_meta.internal_metadata)
+    {
         return upload_part_copy_from_encrypted_source(
             state,
             dst_bucket,
@@ -1079,22 +1081,6 @@ pub(super) async fn upload_part_copy_from_encrypted_source(
         }
     };
 
-    let Some(enc_info) =
-        myfsio_crypto::encryption::EncryptionMetadata::from_metadata(&snap_meta.internal_metadata)
-    else {
-        let _ = tokio::fs::remove_file(&ciphertext_path).await;
-        return s3_error_response(S3Error::new(
-            S3ErrorCode::InternalError,
-            "Source object is marked encrypted but carries no encryption metadata",
-        ));
-    };
-    let Some(enc_svc) = state.encryption.as_ref() else {
-        let _ = tokio::fs::remove_file(&ciphertext_path).await;
-        return s3_error_response(S3Error::new(
-            S3ErrorCode::InternalError,
-            "Source object is encrypted but encryption service is disabled",
-        ));
-    };
     let customer_key = match resolve_copy_source_sse_c_key(headers, &snap_meta.internal_metadata) {
         Ok(key) => key,
         Err(response) => {
@@ -1104,21 +1090,52 @@ pub(super) async fn upload_part_copy_from_encrypted_source(
     };
 
     let plaintext_path = tmp_dir.join(format!("upc-dec-{}", uuid::Uuid::new_v4()));
-    let decrypted = enc_svc
-        .decrypt_object(
+    if mpu_is_sse_c(&snap_meta.internal_metadata) {
+        let decrypted = decrypt_mpu_sse_c_to_file(
+            state,
             &ciphertext_path,
-            &plaintext_path,
-            &enc_info,
+            &snap_meta.internal_metadata,
             customer_key.as_deref(),
+            &plaintext_path,
         )
         .await;
-    let _ = tokio::fs::remove_file(&ciphertext_path).await;
-    if let Err(e) = decrypted {
-        let _ = tokio::fs::remove_file(&plaintext_path).await;
-        return s3_error_response(S3Error::new(
-            S3ErrorCode::InternalError,
-            format!("Source decryption failed: {}", e),
-        ));
+        let _ = tokio::fs::remove_file(&ciphertext_path).await;
+        if let Err(response) = decrypted {
+            return response;
+        }
+    } else {
+        let Some(enc_info) = myfsio_crypto::encryption::EncryptionMetadata::from_metadata(
+            &snap_meta.internal_metadata,
+        ) else {
+            let _ = tokio::fs::remove_file(&ciphertext_path).await;
+            return s3_error_response(S3Error::new(
+                S3ErrorCode::InternalError,
+                "Source object is marked encrypted but carries no encryption metadata",
+            ));
+        };
+        let Some(enc_svc) = state.encryption.as_ref() else {
+            let _ = tokio::fs::remove_file(&ciphertext_path).await;
+            return s3_error_response(S3Error::new(
+                S3ErrorCode::InternalError,
+                "Source object is encrypted but encryption service is disabled",
+            ));
+        };
+        let decrypted = enc_svc
+            .decrypt_object(
+                &ciphertext_path,
+                &plaintext_path,
+                &enc_info,
+                customer_key.as_deref(),
+            )
+            .await;
+        let _ = tokio::fs::remove_file(&ciphertext_path).await;
+        if let Err(e) = decrypted {
+            let _ = tokio::fs::remove_file(&plaintext_path).await;
+            return s3_error_response(S3Error::new(
+                S3ErrorCode::InternalError,
+                format!("Source decryption failed: {}", e),
+            ));
+        }
     }
 
     let plaintext_size = match tokio::fs::metadata(&plaintext_path).await {
@@ -1861,6 +1878,109 @@ pub(super) async fn list_parts_handler(
         }
         Err(e) => storage_err_response(e),
     }
+}
+
+pub(super) fn strip_mpu_sse_c_metadata(metadata: &mut HashMap<String, String>) {
+    for k in [
+        MPU_SSE_C_MARKER,
+        MPU_WRAPPED_ODK,
+        MPU_CHUNK_SIZE,
+        MPU_PART_NUMBERS,
+        MPU_PART_PLAIN_SIZES,
+        MPU_PLAINTEXT_SIZE,
+    ] {
+        metadata.remove(k);
+    }
+}
+
+pub(super) async fn decrypt_mpu_sse_c_to_file(
+    state: &AppState,
+    ciphertext_path: &std::path::Path,
+    internal_metadata: &HashMap<String, String>,
+    customer_key: Option<&[u8]>,
+    dest: &std::path::Path,
+) -> Result<(), Response> {
+    let Some(enc_svc) = state.encryption.as_ref() else {
+        return Err(s3_error_response(S3Error::new(
+            S3ErrorCode::InternalError,
+            "Source object is encrypted but encryption service is disabled",
+        )));
+    };
+    let Some(customer_key) = customer_key.filter(|k| k.len() == 32) else {
+        return Err(s3_error_response(S3Error::new(
+            S3ErrorCode::InvalidRequest,
+            "Source object was created with SSE-C; the copy-source SSE-C customer key headers are required",
+        )));
+    };
+    let Some(wrapped_odk) = internal_metadata.get(MPU_WRAPPED_ODK) else {
+        return Err(s3_error_response(S3Error::from_code(
+            S3ErrorCode::InternalError,
+        )));
+    };
+    let mut ck_arr = [0u8; 32];
+    ck_arr.copy_from_slice(customer_key);
+    let odk = myfsio_crypto::encryption::unwrap_key_with(&ck_arr, wrapped_odk).map_err(|_| {
+        s3_error_response(S3Error::new(
+            S3ErrorCode::AccessDenied,
+            "The SSE-C customer key does not match the key used to encrypt this object",
+        ))
+    })?;
+    let chunk_size = internal_metadata
+        .get(MPU_CHUNK_SIZE)
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(state.config.encryption_chunk_size_bytes);
+    let block_sizes = internal_metadata
+        .get(myfsio_storage::fs_backend::META_KEY_PART_SIZES)
+        .and_then(|r| myfsio_storage::fs_backend::parse_part_sizes(r));
+    let plain_sizes = internal_metadata
+        .get(MPU_PART_PLAIN_SIZES)
+        .and_then(|r| myfsio_storage::fs_backend::parse_part_sizes(r));
+    let part_numbers = internal_metadata
+        .get(MPU_PART_NUMBERS)
+        .and_then(|r| parse_u32_csv(r));
+    let (block_sizes, plain_sizes, part_numbers) = match (block_sizes, plain_sizes, part_numbers) {
+        (Some(b), Some(p), Some(n)) if b.len() == p.len() && p.len() == n.len() => (b, p, n),
+        _ => {
+            return Err(s3_error_response(S3Error::new(
+                S3ErrorCode::InternalError,
+                "SSE-C multipart object metadata is incomplete or inconsistent",
+            )))
+        }
+    };
+
+    let mut blocks = Vec::with_capacity(block_sizes.len());
+    let mut block_offset = 0u64;
+    for i in 0..block_sizes.len() {
+        if plain_sizes[i] > 0 {
+            blocks.push(myfsio_crypto::encryption::MpuStreamBlock {
+                block_offset,
+                block_len: block_sizes[i],
+                part_number: part_numbers[i],
+                part_plaintext_size: plain_sizes[i],
+                plain_start: 0,
+                plain_end_inclusive: plain_sizes[i] - 1,
+            });
+        }
+        block_offset += block_sizes[i];
+    }
+
+    let mut stream =
+        enc_svc.decrypt_mpu_blocks_stream(ciphertext_path, odk, chunk_size, blocks, false);
+    let written = async {
+        let mut out = tokio::fs::File::create(dest).await?;
+        tokio::io::copy(&mut stream, &mut out).await?;
+        tokio::io::AsyncWriteExt::flush(&mut out).await
+    }
+    .await;
+    if let Err(e) = written {
+        let _ = tokio::fs::remove_file(dest).await;
+        return Err(s3_error_response(S3Error::new(
+            S3ErrorCode::InternalError,
+            format!("Source decryption failed: {}", e),
+        )));
+    }
+    Ok(())
 }
 
 pub(super) async fn serve_mpu_sse_c(

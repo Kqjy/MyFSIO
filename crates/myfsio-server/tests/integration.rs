@@ -22187,3 +22187,278 @@ async fn test_peer_credentials_cannot_use_the_ui() {
     );
     assert!(!myfsio_server::middleware::ui_can_see_bucket(&state, &principal, "b").await);
 }
+
+async fn put_sse_c_multipart_object(
+    app: &axum::routing::RouterIntoService<Body>,
+    bucket: &str,
+    object: &str,
+    key: &[u8; 32],
+    parts: &[Vec<u8>],
+) {
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        sse_c_request(
+            Method::POST,
+            &format!("/{bucket}/{object}?uploads"),
+            Some(key),
+            Body::empty(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let upload_id = extract_upload_id(&String::from_utf8(body_bytes(resp).await).unwrap());
+    let mut complete_xml = String::from("<CompleteMultipartUpload>");
+    for (i, part) in parts.iter().enumerate() {
+        let n = i + 1;
+        let resp = tower::ServiceExt::oneshot(
+            app.clone(),
+            sse_c_request(
+                Method::PUT,
+                &format!("/{bucket}/{object}?uploadId={upload_id}&partNumber={n}"),
+                Some(key),
+                Body::from(part.clone()),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = etag_from_response(&resp);
+        complete_xml.push_str(&format!(
+            "<Part><PartNumber>{n}</PartNumber><ETag>\"{etag}\"</ETag></Part>"
+        ));
+    }
+    complete_xml.push_str("</CompleteMultipartUpload>");
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        sse_c_request(
+            Method::POST,
+            &format!("/{bucket}/{object}?uploadId={upload_id}"),
+            None,
+            Body::from(complete_xml),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_copy_object_from_sse_c_multipart_source_decrypts_with_key() {
+    let (app, _tmp) = test_app_sse_c().await;
+    let app = app.into_service();
+    let key = [0x41u8; 32];
+    let wrong_key = [0x42u8; 32];
+    let bucket = "ssec-mpu-copy";
+    tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(Method::PUT, &format!("/{bucket}"), Body::empty()),
+    )
+    .await
+    .unwrap();
+    let part1: Vec<u8> = (0..40000u32).map(|i| (i % 251) as u8).collect();
+    let part2: Vec<u8> = (0..1500u32).map(|i| ((i * 3) % 256) as u8).collect();
+    let mut full = part1.clone();
+    full.extend_from_slice(&part2);
+    put_sse_c_multipart_object(&app, bucket, "src.bin", &key, &[part1, part2]).await;
+
+    let source = format!("/{bucket}/src.bin");
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        copy_source_sse_c_request(Method::PUT, &format!("/{bucket}/dst.bin"), &source, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        copy_source_sse_c_request(
+            Method::PUT,
+            &format!("/{bucket}/dst.bin"),
+            &source,
+            Some(&wrong_key),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        copy_source_sse_c_request(
+            Method::PUT,
+            &format!("/{bucket}/dst.bin"),
+            &source,
+            Some(&key),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(Method::GET, &format!("/{bucket}/dst.bin"), Body::empty()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp
+        .headers()
+        .get("x-amz-server-side-encryption-customer-algorithm")
+        .is_none());
+    assert_eq!(body_bytes(resp).await, full);
+}
+
+#[tokio::test]
+async fn test_upload_part_copy_from_sse_c_multipart_source_decrypts_with_key() {
+    let (app, _tmp) = test_app_sse_c().await;
+    let app = app.into_service();
+    let key = [0x43u8; 32];
+    let wrong_key = [0x44u8; 32];
+    let bucket = "ssec-mpu-upc";
+    tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(Method::PUT, &format!("/{bucket}"), Body::empty()),
+    )
+    .await
+    .unwrap();
+    let part1: Vec<u8> = (0..40000u32).map(|i| (i % 253) as u8).collect();
+    let part2: Vec<u8> = (0..999u32).map(|i| ((i * 5) % 256) as u8).collect();
+    let mut full = part1.clone();
+    full.extend_from_slice(&part2);
+    put_sse_c_multipart_object(&app, bucket, "src.bin", &key, &[part1, part2]).await;
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(
+            Method::POST,
+            &format!("/{bucket}/dst.bin?uploads"),
+            Body::empty(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let upload_id = extract_upload_id(&String::from_utf8(body_bytes(resp).await).unwrap());
+    let part_uri = format!("/{bucket}/dst.bin?uploadId={upload_id}&partNumber=1");
+    let source = format!("/{bucket}/src.bin");
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        copy_source_sse_c_request(Method::PUT, &part_uri, &source, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        copy_source_sse_c_request(Method::PUT, &part_uri, &source, Some(&wrong_key)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        copy_source_sse_c_request(Method::PUT, &part_uri, &source, Some(&key)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(body_bytes(resp).await).unwrap();
+    let etag = body
+        .split("<ETag>")
+        .nth(1)
+        .unwrap()
+        .split("</ETag>")
+        .next()
+        .unwrap()
+        .replace("&quot;", "\"")
+        .trim_matches('"')
+        .to_string();
+
+    let complete_xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"{etag}\"</ETag></Part></CompleteMultipartUpload>"
+    );
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(
+            Method::POST,
+            &format!("/{bucket}/dst.bin?uploadId={upload_id}"),
+            Body::from(complete_xml),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(Method::GET, &format!("/{bucket}/dst.bin"), Body::empty()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_bytes(resp).await, full);
+}
+
+#[tokio::test]
+async fn test_select_on_sse_c_multipart_object_requires_key_and_decrypts() {
+    let (app, _tmp) = test_app_sse_c().await;
+    let app = app.into_service();
+    let key = [0x45u8; 32];
+    let wrong_key = [0x46u8; 32];
+    let bucket = "ssec-mpu-select";
+    tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(Method::PUT, &format!("/{bucket}"), Body::empty()),
+    )
+    .await
+    .unwrap();
+    let mut csv = String::from("name,age\n");
+    while csv.len() < 40000 {
+        csv.push_str("alice,30\n");
+    }
+    let part1 = csv.into_bytes();
+    let part2 = b"bob,40\n".to_vec();
+    put_sse_c_multipart_object(&app, bucket, "people.csv", &key, &[part1, part2]).await;
+
+    let select_xml = r#"<SelectObjectContentRequest><Expression>SELECT name FROM S3Object WHERE CAST(age AS INTEGER) &gt;= 35</Expression><ExpressionType>SQL</ExpressionType><InputSerialization><CSV><FileHeaderInfo>USE</FileHeaderInfo></CSV></InputSerialization><OutputSerialization><CSV/></OutputSerialization></SelectObjectContentRequest>"#;
+    let select = |k: Option<&[u8; 32]>| {
+        let mut req = sse_c_request(
+            Method::POST,
+            &format!("/{bucket}/people.csv?select&select-type=2"),
+            k,
+            Body::from(select_xml),
+        );
+        req.headers_mut()
+            .insert("content-type", "application/xml".parse().unwrap());
+        req
+    };
+
+    let resp = tower::ServiceExt::oneshot(app.clone(), select(None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp = tower::ServiceExt::oneshot(app.clone(), select(Some(&wrong_key)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = tower::ServiceExt::oneshot(app.clone(), select(Some(&key)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_bytes(resp).await;
+    let mut records = String::new();
+    for (name, payload) in parse_select_events(&body) {
+        if name == "Records" {
+            records.push_str(&String::from_utf8_lossy(&payload));
+        }
+    }
+    assert_eq!(records.trim(), "bob");
+}

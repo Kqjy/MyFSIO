@@ -364,7 +364,29 @@ pub(super) async fn copy_object_handler(
 
     let src_enc_info = myfsio_crypto::encryption::EncryptionMetadata::from_metadata(snap_internal);
 
-    let plaintext_path = if let Some(enc_info) = src_enc_info.as_ref() {
+    let plaintext_path = if mpu_is_sse_c(snap_internal) {
+        let customer_key = match resolve_copy_source_sse_c_key(headers, snap_internal) {
+            Ok(k) => k,
+            Err(resp) => {
+                let _ = tokio::fs::remove_file(&source_path).await;
+                return resp;
+            }
+        };
+        let dec_tmp = tmp_dir.join(format!("copy-dec-{}", uuid::Uuid::new_v4()));
+        let decrypted = decrypt_mpu_sse_c_to_file(
+            state,
+            &source_path,
+            snap_internal,
+            customer_key.as_deref(),
+            &dec_tmp,
+        )
+        .await;
+        let _ = tokio::fs::remove_file(&source_path).await;
+        if let Err(resp) = decrypted {
+            return resp;
+        }
+        dec_tmp
+    } else if let Some(enc_info) = src_enc_info.as_ref() {
         let Some(enc_svc) = state.encryption.as_ref() else {
             let _ = tokio::fs::remove_file(&source_path).await;
             return s3_error_response(S3Error::new(
@@ -402,6 +424,7 @@ pub(super) async fn copy_object_handler(
     dst_metadata.remove(myfsio_storage::segments::META_KEY_SEGMENTS);
     dst_metadata.remove("__part_sizes__");
     dst_metadata.remove(SSE_C_KEY_MD5_META);
+    strip_mpu_sse_c_metadata(&mut dst_metadata);
     dst_metadata.extend(requested_object_lock_metadata);
     object_lock::apply_default_retention(state, dst_bucket, &mut dst_metadata).await;
 

@@ -85,24 +85,39 @@ async fn run_streaming_select(
         }
     };
 
-    let served = match serve_object_data(state, snapshot, None, headers, None).await {
-        Ok(served) => served,
-        Err(ObjectReadError::Rejected(response)) => return response,
-        Err(ObjectReadError::Storage(_)) => {
-            return s3_error_response(S3Error::new(S3ErrorCode::NoSuchKey, "Object not found"));
+    let body = if super::mpu_is_sse_c(&snapshot.meta.internal_metadata) {
+        let super::object_read::ObjectSnapshot { meta, link, .. } = snapshot;
+        let response = super::serve_mpu_sse_c(
+            state,
+            link,
+            meta,
+            headers,
+            &super::ObjectQuery::default(),
+            None,
+            None,
+        )
+        .await;
+        if response.status() != StatusCode::OK {
+            return response;
         }
-        Err(ObjectReadError::RangeNotSatisfiable(_)) | Err(ObjectReadError::Internal(_)) => {
-            return s3_error_response(S3Error::new(
-                S3ErrorCode::InternalError,
-                "SelectObjectContent execution failed",
-            ));
+        response.into_body()
+    } else {
+        match serve_object_data(state, snapshot, None, headers, None).await {
+            Ok(served) => served.body,
+            Err(ObjectReadError::Rejected(response)) => return response,
+            Err(ObjectReadError::Storage(_)) => {
+                return s3_error_response(S3Error::new(S3ErrorCode::NoSuchKey, "Object not found"));
+            }
+            Err(ObjectReadError::RangeNotSatisfiable(_)) | Err(ObjectReadError::Internal(_)) => {
+                return s3_error_response(S3Error::new(
+                    S3ErrorCode::InternalError,
+                    "SelectObjectContent execution failed",
+                ));
+            }
         }
     };
 
-    let data_stream = served
-        .body
-        .into_data_stream()
-        .map_err(std::io::Error::other);
+    let data_stream = body.into_data_stream().map_err(std::io::Error::other);
     let reader = SyncIoBridge::new(StreamReader::new(data_stream));
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(16);
