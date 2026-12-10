@@ -859,9 +859,7 @@ impl FsStorageBackend {
         if let Some(parent) = path.parent() {
             Self::create_publish_dir_sync(parent)?;
         }
-        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-        tmp_name.push(format!(".{}.tmp", Uuid::new_v4().simple()));
-        let tmp_path = path.with_file_name(tmp_name);
+        let tmp_path = path.with_file_name(format!(".tmp.{}.tmp", Uuid::new_v4().simple()));
         let result = (|| {
             let file = std::fs::File::create(&tmp_path)?;
             let mut writer = std::io::BufWriter::new(file);

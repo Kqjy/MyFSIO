@@ -795,3 +795,68 @@ async fn concurrent_set_bucket_config_keeps_config_readable() {
         .collect();
     assert!(leftovers.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_legacy_policy_removals_across_buckets_are_not_lost() {
+    let (dir, backend) = create_test_backend();
+    let backend = std::sync::Arc::new(backend);
+    let buckets: Vec<String> = (0..12).map(|i| format!("legacy-{i}")).collect();
+    let mut policies = serde_json::Map::new();
+    for bucket in &buckets {
+        backend.create_bucket(bucket).await.unwrap();
+        policies.insert(
+            bucket.clone(),
+            serde_json::json!({"Version": "2012-10-17", "Statement": []}),
+        );
+    }
+    policies.insert(
+        "untouched".to_string(),
+        serde_json::json!({"Version": "2012-10-17", "Statement": []}),
+    );
+    let config_dir = dir.path().join(".myfsio.sys").join("config");
+    let policy_path = config_dir.join("bucket_policies.json");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        &policy_path,
+        serde_json::json!({ "policies": policies }).to_string(),
+    )
+    .unwrap();
+
+    let mut handles = Vec::new();
+    for bucket in buckets.clone() {
+        let backend = backend.clone();
+        handles.push(tokio::spawn(async move {
+            let mut config = backend.get_bucket_config(&bucket).await.unwrap();
+            config.policy = None;
+            backend.set_bucket_config(&bucket, &config).await.unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    let legacy: Value =
+        serde_json::from_str(&std::fs::read_to_string(&policy_path).unwrap()).unwrap();
+    let remaining = legacy.get("policies").and_then(Value::as_object).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining.contains_key("untouched"));
+    let leftovers: Vec<_> = std::fs::read_dir(&config_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[test]
+fn atomic_write_json_accepts_max_length_file_names() {
+    let dir = tempfile::tempdir().unwrap();
+    for len in [219usize, 240, 255] {
+        let name = format!("{}.json", "n".repeat(len - 5));
+        let path = dir.path().join(&name);
+        FsStorageBackend::atomic_write_json_sync(&path, &serde_json::json!({ "len": len }), true)
+            .unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["len"], len);
+    }
+}
