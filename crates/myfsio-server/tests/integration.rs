@@ -22462,3 +22462,128 @@ async fn test_select_on_sse_c_multipart_object_requires_key_and_decrypts() {
     }
     assert_eq!(records.trim(), "bob");
 }
+
+#[tokio::test]
+async fn copy_object_does_not_inherit_source_acl_or_lock_metadata() {
+    let (app, _tmp) = test_app();
+    app.clone()
+        .oneshot(signed_request(Method::PUT, "/copy-lock", Body::empty()))
+        .await
+        .unwrap();
+    enable_versioning(&app, "copy-lock").await;
+    assert_eq!(
+        put_object_lock_config(&app, "copy-lock", DEFAULT_LOCK_XML).await,
+        StatusCode::OK
+    );
+
+    let request = |key: &str, extra: &[(&str, &str)]| {
+        let mut builder = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/copy-lock/{}", key))
+            .header("x-access-key", TEST_ACCESS_KEY)
+            .header("x-secret-key", TEST_SECRET_KEY);
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::from("payload")).unwrap()
+    };
+    let resp = app
+        .clone()
+        .oneshot(request(
+            "src.txt",
+            &[
+                ("x-amz-object-lock-legal-hold", "ON"),
+                ("x-amz-acl", "public-read"),
+            ],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let get_acl = |key: &'static str| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(signed_request(
+                    Method::GET,
+                    &format!("/copy-lock/{}?acl", key),
+                    Body::empty(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            String::from_utf8(
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap()
+        }
+    };
+    let bypass_delete = |key: &str, version: &str| {
+        Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/copy-lock/{}?versionId={}", key, version))
+            .header("x-access-key", TEST_ACCESS_KEY)
+            .header("x-secret-key", TEST_SECRET_KEY)
+            .header("x-amz-bypass-governance-retention", "true")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert!(get_acl("src.txt").await.contains("AllUsers"));
+
+    let resp = app
+        .clone()
+        .oneshot(request(
+            "plain.txt",
+            &[("x-amz-copy-source", "/copy-lock/src.txt")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let plain_version = resp.headers()["x-amz-version-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(!get_acl("plain.txt").await.contains("AllUsers"));
+
+    let resp = app
+        .clone()
+        .oneshot(bypass_delete("plain.txt", &plain_version))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "copy must not inherit the source legal hold"
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(request(
+            "held.txt",
+            &[
+                ("x-amz-copy-source", "/copy-lock/src.txt"),
+                ("x-amz-acl", "public-read"),
+                ("x-amz-object-lock-legal-hold", "ON"),
+            ],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let held_version = resp.headers()["x-amz-version-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(get_acl("held.txt").await.contains("AllUsers"));
+
+    let resp = app
+        .clone()
+        .oneshot(bypass_delete("held.txt", &held_version))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}

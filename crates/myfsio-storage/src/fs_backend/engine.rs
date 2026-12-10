@@ -1057,7 +1057,7 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             },
         );
 
-        let (etag, new_size, src_metadata, linked_segments) = match copy_res {
+        let (etag, new_size, mut src_metadata, linked_segments) = match copy_res {
             Ok(v) => v,
             Err(e) => {
                 run_blocking(|| {
@@ -1067,6 +1067,9 @@ impl crate::traits::StorageEngine for FsStorageBackend {
                 return Err(e);
             }
         };
+        src_metadata.remove("__acl__");
+        src_metadata.remove(myfsio_common::object_lock::LEGAL_HOLD_METADATA_KEY);
+        src_metadata.remove(myfsio_common::object_lock::RETENTION_METADATA_KEY);
 
         let finalize = run_blocking(|| {
             let quota_lock = self.quota_lock_if_configured(dst_bucket);

@@ -134,6 +134,12 @@ pub(super) async fn copy_object_handler(
     {
         return response;
     }
+    if let Err(response) = header_acl_request(headers) {
+        return response;
+    }
+    let owner_id = principal
+        .map(|p| p.user_id.clone())
+        .unwrap_or_else(|| "myfsio".to_string());
 
     let (src_bucket, src_key, src_version_id) = match parse_copy_source(copy_source) {
         Ok(parts) => parts,
@@ -425,6 +431,12 @@ pub(super) async fn copy_object_handler(
     dst_metadata.remove("__part_sizes__");
     dst_metadata.remove(SSE_C_KEY_MD5_META);
     strip_mpu_sse_c_metadata(&mut dst_metadata);
+    dst_metadata.remove(myfsio_common::object_lock::LEGAL_HOLD_METADATA_KEY);
+    dst_metadata.remove(myfsio_common::object_lock::RETENTION_METADATA_KEY);
+    if let Err(response) = apply_object_acl(headers, &mut dst_metadata, &owner_id) {
+        let _ = tokio::fs::remove_file(&plaintext_path).await;
+        return response;
+    }
     dst_metadata.extend(requested_object_lock_metadata);
     object_lock::apply_default_retention(state, dst_bucket, &mut dst_metadata).await;
 
