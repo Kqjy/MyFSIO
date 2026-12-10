@@ -22493,6 +22493,11 @@ async fn copy_object_does_not_inherit_source_acl_or_lock_metadata() {
             "src.txt",
             &[
                 ("x-amz-object-lock-legal-hold", "ON"),
+                ("x-amz-object-lock-mode", "COMPLIANCE"),
+                (
+                    "x-amz-object-lock-retain-until-date",
+                    "2099-01-01T00:00:00Z",
+                ),
                 ("x-amz-acl", "public-read"),
             ],
         ))
@@ -22549,6 +22554,13 @@ async fn copy_object_does_not_inherit_source_acl_or_lock_metadata() {
         .unwrap()
         .to_string();
     assert!(!get_acl("plain.txt").await.contains("AllUsers"));
+    let (ret_status, ret_body) = object_retention_body(&app, "copy-lock", "plain.txt").await;
+    assert_eq!(ret_status, StatusCode::OK);
+    assert!(
+        ret_body.contains("<Mode>GOVERNANCE</Mode>") && !ret_body.contains("2099-01-01"),
+        "copy must apply bucket default retention instead of source COMPLIANCE retention, got {}",
+        ret_body
+    );
 
     let resp = app
         .clone()
@@ -22558,8 +22570,37 @@ async fn copy_object_does_not_inherit_source_acl_or_lock_metadata() {
     assert_eq!(
         resp.status(),
         StatusCode::NO_CONTENT,
-        "copy must not inherit the source legal hold"
+        "copy must not inherit source legal hold or COMPLIANCE retention"
     );
+
+    let resp = app
+        .clone()
+        .oneshot(request(
+            "granted.txt",
+            &[
+                ("x-amz-copy-source", "/copy-lock/src.txt"),
+                ("x-amz-grant-read", "id=\"reader-user\""),
+            ],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let granted_acl = get_acl("granted.txt").await;
+    assert!(granted_acl.contains("reader-user"));
+    assert!(!granted_acl.contains("AllUsers"));
+
+    let resp = app
+        .clone()
+        .oneshot(request(
+            "invalid-acl.txt",
+            &[
+                ("x-amz-copy-source", "/copy-lock/src.txt"),
+                ("x-amz-acl", "not-a-valid-acl"),
+            ],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     let resp = app
         .clone()

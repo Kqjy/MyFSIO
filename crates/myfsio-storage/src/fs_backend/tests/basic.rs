@@ -1018,6 +1018,47 @@ async fn test_copy_object() {
 }
 
 #[tokio::test]
+async fn test_copy_object_strips_acl_and_lock_metadata() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("src-bucket").await.unwrap();
+    backend.create_bucket("dst-bucket").await.unwrap();
+
+    let mut metadata = HashMap::new();
+    metadata.insert("custom".to_string(), "keep".to_string());
+    metadata.insert(
+        "__acl__".to_string(),
+        r#"{"owner":"alice","grants":[]}"#.to_string(),
+    );
+    metadata.insert(
+        myfsio_common::object_lock::LEGAL_HOLD_METADATA_KEY.to_string(),
+        "ON".to_string(),
+    );
+    metadata.insert(
+        myfsio_common::object_lock::RETENTION_METADATA_KEY.to_string(),
+        r#"{"mode":"COMPLIANCE","retain_until_date":"2099-01-01T00:00:00Z"}"#.to_string(),
+    );
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(b"locked".to_vec()));
+    backend
+        .put_object("src-bucket", "locked.txt", data, Some(metadata))
+        .await
+        .unwrap();
+
+    backend
+        .copy_object("src-bucket", "locked.txt", "dst-bucket", "copied.txt")
+        .await
+        .unwrap();
+
+    let copied_meta = backend
+        .get_object_metadata("dst-bucket", "copied.txt")
+        .await
+        .unwrap();
+    assert_eq!(copied_meta.get("custom").map(String::as_str), Some("keep"));
+    assert!(!copied_meta.contains_key("__acl__"));
+    assert!(!copied_meta.contains_key(myfsio_common::object_lock::LEGAL_HOLD_METADATA_KEY));
+    assert!(!copied_meta.contains_key(myfsio_common::object_lock::RETENTION_METADATA_KEY));
+}
+
+#[tokio::test]
 async fn test_versioning() {
     let (_dir, backend) = create_test_backend();
     backend.create_bucket("test-bucket").await.unwrap();
