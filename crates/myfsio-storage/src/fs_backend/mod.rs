@@ -1030,6 +1030,13 @@ impl FsStorageBackend {
             .collect()
     }
 
+    fn lock_all_object_stripes_write(&self) -> Vec<parking_lot::RwLockWriteGuard<'_, ()>> {
+        self.object_lock_stripes
+            .iter()
+            .map(|stripe| stripe.write())
+            .collect()
+    }
+
     pub fn lock_object_write(
         &self,
         bucket: &str,

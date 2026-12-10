@@ -97,6 +97,7 @@ impl crate::traits::StorageEngine for FsStorageBackend {
     async fn delete_bucket(&self, name: &str) -> StorageResult<()> {
         run_blocking(|| {
             let bucket_path = self.require_bucket(name)?;
+            let _object_guards = self.lock_all_object_stripes_write();
             let (has_objects, has_versions, has_multipart) = self
                 .check_bucket_contents_sync(&bucket_path)
                 .map_err(StorageError::Io)?;

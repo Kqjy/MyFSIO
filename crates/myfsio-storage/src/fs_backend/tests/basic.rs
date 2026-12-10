@@ -137,6 +137,29 @@ async fn test_delete_bucket() {
     assert!(!backend.bucket_exists("test-bucket").await.unwrap());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_delete_bucket_waits_for_in_flight_object_commit() {
+    let (dir, backend) = create_test_backend();
+    let backend = std::sync::Arc::new(backend);
+    backend.create_bucket("race-bucket").await.unwrap();
+
+    let guard = backend.lock_object_write("race-bucket", "late.txt");
+    let deleter = {
+        let backend = backend.clone();
+        tokio::spawn(async move { backend.delete_bucket("race-bucket").await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!deleter.is_finished());
+
+    let committed = dir.path().join("race-bucket").join("late.txt");
+    std::fs::write(&committed, b"committed").unwrap();
+    drop(guard);
+
+    let result = deleter.await.unwrap();
+    assert!(matches!(result, Err(StorageError::BucketNotEmpty(_))));
+    assert!(committed.exists());
+}
+
 #[tokio::test]
 async fn test_delete_nonempty_bucket_fails() {
     let (_dir, backend) = create_test_backend();
