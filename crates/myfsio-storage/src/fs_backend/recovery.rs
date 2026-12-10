@@ -255,7 +255,9 @@ impl FsStorageBackend {
                 if (live_mtime - expected_mtime).abs() >= 1e-3 {
                     return discard("the live data does not carry the staged commit's timestamp");
                 }
-                false
+                existing
+                    .as_ref()
+                    .is_some_and(|e| e.get("metadata") == entry.get("metadata"))
             }
         };
         if live_meta.len() != expected_size {
@@ -382,7 +384,10 @@ impl FsStorageBackend {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        {
+        let already_published = existing
+            .as_ref()
+            .is_some_and(|e| e.get("metadata") == entry.get("metadata"));
+        if !already_published {
             let (sidecar_path, entry_name) = self.sidecar_file_for_key(&bucket, &key);
             self.write_sidecar_file(&sidecar_path, &entry_name, entry)?;
         }

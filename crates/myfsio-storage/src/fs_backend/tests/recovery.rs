@@ -663,3 +663,129 @@ async fn recovery_replayed_after_a_second_crash_does_not_poison_opaque_etags() {
         .finish_recovered_commit_sync(&second.published[0].staged_path)
         .unwrap();
 }
+
+#[tokio::test]
+async fn recovery_replay_keeps_tags_written_after_the_first_publish() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("rec-tags").await.unwrap();
+    put_listing_object(&backend, "rec-tags", "obj.bin", b"payload").await;
+
+    let (len, ns, mtime) = live_ns(&backend, "rec-tags", "obj.bin");
+    alter_recorded_commit_ns(&backend, "rec-tags", "obj.bin", Some(ns - 777));
+    let staged = write_crafted_stage(
+        &backend,
+        "tags-replay",
+        "rec-tags",
+        "obj.bin",
+        "0000000000000000000000000000beef-3",
+        len,
+        &mtime,
+        &[(META_KEY_COMMIT_MTIME_NS, &ns.to_string())],
+    );
+
+    let first = backend.recover_staged_commits_sync().unwrap();
+    assert_eq!(first.published.len(), 1);
+    assert!(staged.exists());
+
+    let tags = vec![myfsio_common::types::Tag {
+        key: "team".to_string(),
+        value: "storage".to_string(),
+    }];
+    backend
+        .set_object_tags("rec-tags", "obj.bin", &tags)
+        .await
+        .unwrap();
+
+    let second = backend.recover_staged_commits_sync().unwrap();
+    assert_eq!(second.published.len(), 1);
+    assert_eq!(second.poisoned, 0);
+    let kept = backend
+        .get_object_tags("rec-tags", "obj.bin")
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].key, "team");
+    assert_eq!(kept[0].value, "storage");
+}
+
+#[tokio::test]
+async fn legacy_staged_commit_replay_does_not_poison_opaque_etags() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("rec-legacy-replay").await.unwrap();
+    put_listing_object(&backend, "rec-legacy-replay", "sse.bin", b"ciphertext").await;
+
+    let (len, _ns, mtime) = live_ns(&backend, "rec-legacy-replay", "sse.bin");
+    alter_recorded_commit_ns(&backend, "rec-legacy-replay", "sse.bin", None);
+    let staged = write_crafted_stage(
+        &backend,
+        "legacy-sse-replay",
+        "rec-legacy-replay",
+        "sse.bin",
+        "0000000000000000000000000000cafe-2",
+        len,
+        &mtime,
+        &[("x-amz-server-side-encryption", "AES256")],
+    );
+    let staged_entry: Value =
+        serde_json::from_str(&std::fs::read_to_string(&staged).unwrap()).unwrap();
+    let staged_meta: HashMap<String, String> = staged_entry["metadata"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+        .collect();
+    backend
+        .write_live_metadata_entry_sync("rec-legacy-replay", "sse.bin", &staged_meta)
+        .unwrap();
+    backend
+        .meta_read_cache
+        .lock()
+        .pop(&("rec-legacy-replay".to_string(), "sse.bin".to_string()));
+
+    let recovery = backend.recover_staged_commits_sync().unwrap();
+    assert_eq!(recovery.poisoned, 0);
+    assert_eq!(recovery.published.len(), 1);
+    let after = backend.read_metadata_sync("rec-legacy-replay", "sse.bin");
+    assert!(!after.contains_key(META_KEY_CORRUPTED));
+}
+
+#[tokio::test]
+async fn recovery_discards_the_persisted_listing_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = create_listing_backend(dir.path().to_path_buf(), true, 4096);
+    backend.create_bucket("rec-list").await.unwrap();
+    put_listing_object(&backend, "rec-list", "obj.bin", b"payload").await;
+    let before = backend
+        .list_objects("rec-list", &ListParams::default())
+        .await
+        .unwrap();
+    assert_eq!(before.objects.len(), 1);
+    assert!(backend.bucket_listing_dir("rec-list").exists());
+
+    let (len, ns, mtime) = live_ns(&backend, "rec-list", "obj.bin");
+    alter_recorded_commit_ns(&backend, "rec-list", "obj.bin", Some(ns - 777));
+    write_crafted_stage(
+        &backend,
+        "list-recover",
+        "rec-list",
+        "obj.bin",
+        "0000000000000000000000000000f00d-4",
+        len,
+        &mtime,
+        &[(META_KEY_COMMIT_MTIME_NS, &ns.to_string())],
+    );
+
+    let recovery = backend.recover_staged_commits_sync().unwrap();
+    assert_eq!(recovery.published.len(), 1);
+    assert!(!backend.bucket_listing_dir("rec-list").exists());
+
+    let after = backend
+        .list_objects("rec-list", &ListParams::default())
+        .await
+        .unwrap();
+    assert_eq!(after.objects.len(), 1);
+    assert_eq!(
+        after.objects[0].etag.as_deref(),
+        Some("0000000000000000000000000000f00d-4")
+    );
+}
