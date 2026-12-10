@@ -21572,3 +21572,221 @@ async fn test_ui_add_and_update_peer_reject_plain_http_when_https_required() {
         "http://peer.example.com"
     );
 }
+
+const UPLOADER_ACCESS_KEY: &str = "AKUPLOADER0000000000";
+
+fn upload_scope_state(
+    uploader_policies: serde_json::Value,
+) -> (
+    myfsio_server::state::AppState,
+    tempfile::TempDir,
+    tempfile::TempDir,
+) {
+    let iam_dir = tempfile::TempDir::new().unwrap();
+    let iam_file = iam_dir.path().join("iam.json");
+    std::fs::write(
+        &iam_file,
+        serde_json::json!({
+            "version": 2,
+            "users": [
+                {
+                    "user_id": "u-test1234",
+                    "display_name": "admin",
+                    "enabled": true,
+                    "access_keys": [{
+                        "access_key": TEST_ACCESS_KEY,
+                        "secret_key": TEST_SECRET_KEY,
+                        "status": "active"
+                    }],
+                    "policies": [{"bucket": "*", "actions": ["*"], "prefix": "*"}]
+                },
+                {
+                    "user_id": "u-uploader",
+                    "display_name": "uploader",
+                    "enabled": true,
+                    "access_keys": [{
+                        "access_key": UPLOADER_ACCESS_KEY,
+                        "secret_key": "uploader-secret",
+                        "status": "active"
+                    }],
+                    "policies": uploader_policies
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (state, tmp) = test_ui_state_with(|config| config.iam_config_path = iam_file);
+    (state, tmp, iam_dir)
+}
+
+fn uploader_session(state: &myfsio_server::state::AppState) -> (String, String) {
+    let (session_id, mut session) = state.sessions.create();
+    session.user_id = Some(UPLOADER_ACCESS_KEY.to_string());
+    session.display_name = Some("uploader".to_string());
+    let csrf = session.csrf_token.clone();
+    state.sessions.save(&session_id, session);
+    (session_id, csrf)
+}
+
+async fn ui_upload_as_uploader(
+    state: &myfsio_server::state::AppState,
+    bucket: &str,
+    key: &str,
+) -> StatusCode {
+    let (session_id, csrf) = uploader_session(state);
+    let boundary = "----UiScopeBoundary";
+    let fields = vec![("object_key".to_string(), key.to_string())];
+    let body = multipart_form_body(boundary, &fields, Some(("object", b"hello")));
+    myfsio_server::create_ui_router(state.clone())
+        .oneshot(ui_body_request(
+            Method::POST,
+            &format!("/ui/buckets/{}/upload", bucket),
+            &session_id,
+            &csrf,
+            &format!("multipart/form-data; boundary={}", boundary),
+            Body::from(body),
+        ))
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn test_ui_upload_rejects_read_only_user() {
+    let (state, _tmp, _iam) = upload_scope_state(serde_json::json!([
+        {"bucket": "scoped", "actions": ["read", "list"], "prefix": "*"}
+    ]));
+    state.storage.create_bucket("scoped").await.unwrap();
+    assert_eq!(
+        ui_upload_as_uploader(&state, "scoped", "a.txt").await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn test_ui_upload_allows_prefix_scoped_writer() {
+    let (state, _tmp, _iam) = upload_scope_state(serde_json::json!([
+        {"bucket": "scoped", "actions": ["write"], "prefix": "uploads/*"}
+    ]));
+    state.storage.create_bucket("scoped").await.unwrap();
+    assert!(ui_upload_as_uploader(&state, "scoped", "uploads/a.txt")
+        .await
+        .is_success());
+    assert_eq!(
+        ui_upload_as_uploader(&state, "scoped", "other/a.txt").await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn test_ui_upload_allows_writer_with_prefix_scoped_deny() {
+    let (state, _tmp, _iam) = upload_scope_state(serde_json::json!([
+        {"bucket": "scoped", "actions": ["*"], "prefix": "*"},
+        {"bucket": "scoped", "actions": ["write"], "prefix": "secret/*", "effect": "Deny"}
+    ]));
+    state.storage.create_bucket("scoped").await.unwrap();
+    assert!(ui_upload_as_uploader(&state, "scoped", "public/a.txt")
+        .await
+        .is_success());
+    assert_eq!(
+        ui_upload_as_uploader(&state, "scoped", "secret/a.txt").await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn test_ui_upload_allows_bucket_policy_object_grant() {
+    let (state, _tmp, _iam) = upload_scope_state(serde_json::json!([]));
+    let s3_app = myfsio_server::create_router(state.clone());
+    s3_app
+        .clone()
+        .oneshot(signed_request(Method::PUT, "/scoped", Body::empty()))
+        .await
+        .unwrap();
+    let policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": [UPLOADER_ACCESS_KEY]},
+            "Action": ["s3:PutObject"],
+            "Resource": ["arn:aws:s3:::scoped/*"]
+        }]
+    });
+    let resp = s3_app
+        .oneshot(signed_request(
+            Method::PUT,
+            "/scoped?policy",
+            Body::from(policy.to_string()),
+        ))
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "got {}", resp.status());
+    assert!(ui_upload_as_uploader(&state, "scoped", "a.txt")
+        .await
+        .is_success());
+}
+
+#[tokio::test]
+async fn test_ui_upload_rejects_second_file_field() {
+    let (state, _tmp) = test_ui_state();
+    state.storage.create_bucket("dup").await.unwrap();
+    let (session_id, csrf) = authenticated_ui_session(&state);
+    let boundary = "----UiDupBoundary";
+    let mut body = multipart_form_body(
+        boundary,
+        &[("object_key".to_string(), "a.txt".to_string())],
+        Some(("object", b"one")),
+    );
+    let tail = format!("--{}--\r\n", boundary);
+    body.truncate(body.len() - tail.len());
+    body.extend_from_slice(
+        format!(
+            "--{}\r\nContent-Disposition: form-data; name=\"object\"; filename=\"g\"\r\nContent-Type: application/octet-stream\r\n\r\ntwo\r\n{}",
+            boundary, tail
+        )
+        .as_bytes(),
+    );
+    let resp = myfsio_server::create_ui_router(state.clone())
+        .oneshot(ui_body_request(
+            Method::POST,
+            "/ui/buckets/dup/upload",
+            &session_id,
+            &csrf,
+            &format!("multipart/form-data; boundary={}", boundary),
+            Body::from(body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_ui_login_rate_limit_is_per_client_ip() {
+    let (state, _tmp) = test_ui_state_with(|config| {
+        config.ratelimit_ui_login = myfsio_server::config::RateLimitSetting::new(2, 60);
+        config.num_trusted_proxies = 0;
+    });
+    let app = myfsio_server::create_ui_router(state);
+    let login_from = |ip: &str| {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/login")
+            .header("accept", "application/json")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+                format!("{}:40000", ip).parse().unwrap(),
+            ));
+        req
+    };
+    for _ in 0..2 {
+        let resp = app.clone().oneshot(login_from("10.0.0.1")).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    let blocked = app.clone().oneshot(login_from("10.0.0.1")).await.unwrap();
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    let other = app.clone().oneshot(login_from("10.0.0.2")).await.unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+}

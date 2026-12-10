@@ -1266,6 +1266,18 @@ async fn s3_xml_error_to_json(response: Response) -> Response {
 
 fn multipart_json_error(err: multer::Error) -> Response {
     match err {
+        multer::Error::FieldSizeExceeded { limit, field_name }
+            if field_name.as_deref() == Some("object") =>
+        {
+            json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("The file may not exceed {}", human_size(limit)),
+            )
+        }
+        multer::Error::StreamSizeExceeded { limit } => json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("The upload may not exceed {}", human_size(limit)),
+        ),
         multer::Error::FieldSizeExceeded { limit, .. } => json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
@@ -2493,17 +2505,8 @@ pub async fn upload_object(
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Missing multipart boundary"),
     };
 
-    if let Err(resp) = ensure_ui_authorized(
-        &state,
-        &session,
-        &bucket_name,
-        "write",
-        Some("s3:PutObject"),
-        None,
-    )
-    .await
-    {
-        return resp;
+    if session.read(|s| s.user_id.clone()).is_none() {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in to continue.");
     }
 
     let stream = BodyStream::new(body)
@@ -2512,7 +2515,10 @@ pub async fn upload_object(
     let constraints = multer::Constraints::new().size_limit(
         multer::SizeLimit::new()
             .per_field(handlers::POST_FORM_FIELD_LIMIT)
-            .for_field("object", UI_SINGLE_UPLOAD_LIMIT),
+            .for_field("object", UI_SINGLE_UPLOAD_LIMIT)
+            .whole_stream(
+                UI_SINGLE_UPLOAD_LIMIT.saturating_add(handlers::POST_FORM_FIELD_LIMIT * 4),
+            ),
     );
     let mut multipart = multer::Multipart::with_constraints(stream, boundary, constraints);
 
@@ -2539,8 +2545,32 @@ pub async fn upload_object(
                 _ => {}
             },
             "object" => {
+                if spooled.is_some() {
+                    return json_error(StatusCode::BAD_REQUEST, "Upload one file at a time");
+                }
                 file_name = field.file_name().map(|s| s.to_string());
                 file_content_type = field.content_type().map(|mime| mime.to_string());
+
+                let Some(candidate_key) = object_key
+                    .clone()
+                    .or(file_name.clone())
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                else {
+                    return json_error(StatusCode::BAD_REQUEST, "Object key is required");
+                };
+                if let Err(resp) = ensure_ui_authorized(
+                    &state,
+                    &session,
+                    &bucket_name,
+                    "write",
+                    Some("s3:PutObject"),
+                    Some(&candidate_key),
+                )
+                .await
+                {
+                    return resp;
+                }
 
                 let temp = match tempfile::NamedTempFile::new() {
                     Ok(t) => t,
@@ -2579,12 +2609,7 @@ pub async fn upload_object(
                             }
                         }
                         Ok(None) => break,
-                        Err(e) => {
-                            return json_error(
-                                StatusCode::BAD_REQUEST,
-                                format!("Failed to read upload: {}", e),
-                            )
-                        }
+                        Err(e) => return multipart_json_error(e),
                     }
                 }
                 if let Err(e) = file.flush().await {

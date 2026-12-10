@@ -227,11 +227,11 @@ window.BucketDetailUpload = (function() {
     const uploadRegular = (file, objectKey, metadata, progressItem) => {
       return new Promise((resolve, reject) => {
         const formData = new FormData();
-        formData.append('object', file);
         formData.append('object_key', objectKey);
         if (metadata) formData.append('metadata', JSON.stringify(metadata));
         const token = csrfToken();
         if (token) formData.append('csrf_token', token);
+        formData.append('object', file);
 
         const xhr = new XMLHttpRequest();
         activeXHRs.push(xhr);

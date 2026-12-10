@@ -711,7 +711,7 @@ impl MetricsService {
 
     fn collect_range(&self, hours: u64, scope: MetricsScope) -> RangeWindow {
         let hours = self.clamp_hours(hours);
-        let mut range = self.collect_span(hours * 3600, scope);
+        let mut range = self.collect_span(hours.saturating_mul(3600), scope);
         range.hours = hours;
         range
     }
@@ -784,7 +784,7 @@ impl MetricsService {
             let inner = self.inner.lock();
             match hours {
                 Some(h) => {
-                    let cutoff = now_secs() - (self.clamp_hours(h) * 3600) as f64;
+                    let cutoff = now_secs() - self.clamp_hours(h).saturating_mul(3600) as f64;
                     inner
                         .snapshots
                         .iter()
@@ -836,9 +836,10 @@ impl MetricsService {
     ) -> Value {
         let limit = limit.clamp(1, RECENT_ERRORS_CAPACITY);
         let cutoff = hours.map(|h| {
-            let span = chrono::Duration::hours(self.clamp_hours(h) as i64);
-            Utc::now()
-                .checked_sub_signed(span)
+            i64::try_from(self.clamp_hours(h))
+                .ok()
+                .and_then(chrono::Duration::try_hours)
+                .and_then(|span| Utc::now().checked_sub_signed(span))
                 .unwrap_or(DateTime::<Utc>::MIN_UTC)
         });
         let inner = self.inner.lock();
