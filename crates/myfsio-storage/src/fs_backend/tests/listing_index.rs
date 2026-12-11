@@ -1639,7 +1639,13 @@ async fn test_rolled_back_archive_after_rebuild_keeps_counters_exact() {
     assert_counter_equivalence(&backend, bucket);
 
     let live_metadata = backend.read_metadata_sync(bucket, "key");
-    backend.rollback_failed_commit_sync(bucket, "key", &live_metadata, Some(&archived_version_id));
+    backend.rollback_failed_commit_sync(
+        bucket,
+        "key",
+        &live_metadata,
+        None,
+        Some(&archived_version_id),
+    );
     assert!(backend.live_listing_counters_sync(bucket).is_none());
     backend
         .list_objects(bucket, &ListParams::default())
