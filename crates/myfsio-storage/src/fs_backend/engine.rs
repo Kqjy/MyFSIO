@@ -702,6 +702,9 @@ impl crate::traits::StorageEngine for FsStorageBackend {
                 if !stored_meta.is_empty() {
                     self.delete_metadata_sync(bucket, key)
                         .map_err(StorageError::Io)?;
+                    if let Some(seg_id) = stored_meta.get(crate::segments::META_KEY_SEGMENTS) {
+                        self.release_segment_dir(bucket, seg_id);
+                    }
                     self.invalidate_bucket_caches(bucket);
                     self.update_listing_index_after_commit(bucket, key);
                     return Ok(DeleteOutcome {

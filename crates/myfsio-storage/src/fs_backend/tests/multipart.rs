@@ -1778,6 +1778,20 @@ async fn test_range_at_object_end_is_invalid_and_leaves_no_read_links() {
         );
     }
 
+    backend.create_bucket("seg-ver").await.unwrap();
+    backend.set_versioning("seg-ver", true).await.unwrap();
+    let (_, obj) = seed_segmented_object(&backend, "seg-ver", "v.bin", &parts_data).await;
+    let version_id = obj.version_id.clone().expect("versioned complete");
+    for (start, len) in [(total, Some(1)), (total, None), (total + 10, Some(5))] {
+        let result = backend
+            .get_object_version_range("seg-ver", "v.bin", &version_id, start, len)
+            .await;
+        assert!(
+            matches!(result, Err(StorageError::InvalidRange)),
+            "version start {start} len {len:?}"
+        );
+    }
+
     backend.create_bucket("plain").await.unwrap();
     backend
         .put_object(
@@ -1802,4 +1816,31 @@ async fn test_range_at_object_end_is_invalid_and_leaves_no_read_links() {
         })
         .unwrap_or(0);
     assert_eq!(leftover, 0);
+}
+
+#[tokio::test]
+async fn failed_delete_before_metadata_removal_keeps_segment_dir() {
+    let _fp = failpoint_test_guard();
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("seg-del").await.unwrap();
+    let parts_data = segmented_parts();
+    let (upload_id, _) = seed_segmented_object(&backend, "seg-del", "v.bin", &parts_data).await;
+    let seg_dir = backend.segments_bucket_root("seg-del").join(&upload_id);
+    assert!(seg_dir.is_dir());
+
+    crate::failpoints::set(
+        &backend.root,
+        "delete:before-meta-remove",
+        crate::failpoints::FailAction::Error(std::io::ErrorKind::Other),
+    );
+    let result = backend.delete_object("seg-del", "v.bin").await;
+    crate::failpoints::clear(&backend.root, "delete:before-meta-remove");
+    assert!(result.is_err());
+    assert!(
+        seg_dir.is_dir(),
+        "segments must outlive the metadata that references them"
+    );
+
+    backend.delete_object("seg-del", "v.bin").await.unwrap();
+    assert!(!seg_dir.exists());
 }

@@ -536,21 +536,23 @@ impl FsStorageBackend {
             .as_ref()
             .and_then(|record| record.get("is_delete_marker").and_then(Value::as_bool))
             .unwrap_or(false);
-        if manifest_path.is_file() {
-            if let Some(seg_id) = record.as_ref().and_then(|record| {
-                record
-                    .get("segment_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            }) {
-                if Some(seg_id.as_str()) != keep_segments {
-                    self.release_segment_dir(bucket_name, &seg_id);
-                }
-            }
-            Self::safe_unlink(&manifest_path)?;
-        }
+        let segment_to_release = if manifest_path.is_file() {
+            record
+                .as_ref()
+                .and_then(|record| record.get("segment_id").and_then(Value::as_str))
+                .filter(|seg_id| Some(*seg_id) != keep_segments)
+                .map(str::to_string)
+        } else {
+            None
+        };
         if data_path.is_file() {
             Self::safe_unlink(&data_path)?;
+        }
+        if manifest_path.is_file() {
+            Self::safe_unlink(&manifest_path)?;
+        }
+        if let Some(seg_id) = segment_to_release {
+            self.release_segment_dir(bucket_name, &seg_id);
         }
         let versions_root = self.bucket_versions_root(bucket_name);
         self.cleanup_empty_parents(&manifest_path, &versions_root);
