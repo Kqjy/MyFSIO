@@ -746,11 +746,18 @@ impl FsStorageBackend {
             }
         }
 
+        let existing_tags = if is_overwrite {
+            self.read_index_entry_sync(bucket_name, key)
+                .and_then(|entry| entry.get("tags").cloned())
+        } else {
+            None
+        };
         let abort_commit = |e: std::io::Error| {
             self.rollback_failed_commit_sync(
                 bucket_name,
                 key,
                 &existing_meta,
+                existing_tags.as_ref(),
                 archived_version_id.as_deref(),
             );
             StorageError::Io(e)

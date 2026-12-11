@@ -1550,3 +1550,97 @@ async fn test_initiate_multipart_races_delete_bucket() {
         }
     }
 }
+
+async fn put_bytes(backend: &FsStorageBackend, bucket: &str, key: &str, body: &[u8]) -> String {
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(body.to_vec()));
+    backend
+        .put_object(bucket, key, data, None)
+        .await
+        .unwrap()
+        .version_id
+        .unwrap()
+}
+
+fn tag_pairs(tags: Vec<Tag>) -> Vec<(String, String)> {
+    tags.into_iter().map(|tag| (tag.key, tag.value)).collect()
+}
+
+fn sample_tags() -> Vec<Tag> {
+    vec![Tag {
+        key: "team".to_string(),
+        value: "storage".to_string(),
+    }]
+}
+
+#[tokio::test]
+async fn test_deleting_newest_version_keeps_newer_delete_marker_active() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("vb").await.unwrap();
+    backend.set_versioning("vb", true).await.unwrap();
+
+    put_bytes(&backend, "vb", "k", b"v1").await;
+    let marker = backend.delete_object("vb", "k").await.unwrap();
+    assert!(marker.is_delete_marker);
+    let v2 = put_bytes(&backend, "vb", "k", b"v2").await;
+
+    backend.delete_object_version("vb", "k", &v2).await.unwrap();
+
+    assert!(
+        backend.head_object("vb", "k").await.is_err(),
+        "the delete marker is newer than v1, so the key must stay deleted"
+    );
+    let active = backend.read_delete_marker_sync("vb", "k").map(|(id, _)| id);
+    assert_eq!(active, marker.version_id);
+}
+
+#[tokio::test]
+async fn test_restoring_archived_version_keeps_its_tags() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("vb").await.unwrap();
+    backend.set_versioning("vb", true).await.unwrap();
+
+    put_bytes(&backend, "vb", "k", b"v1").await;
+    backend
+        .set_object_tags("vb", "k", &sample_tags())
+        .await
+        .unwrap();
+    let v2 = put_bytes(&backend, "vb", "k", b"v2").await;
+    assert!(backend.get_object_tags("vb", "k").await.unwrap().is_empty());
+
+    backend.delete_object_version("vb", "k", &v2).await.unwrap();
+
+    let (_, stream) = backend.get_object("vb", "k").await.unwrap();
+    assert_eq!(read_stream_to_end(stream).await, b"v1");
+    assert_eq!(
+        tag_pairs(backend.get_object_tags("vb", "k").await.unwrap()),
+        tag_pairs(sample_tags())
+    );
+}
+
+#[tokio::test]
+async fn test_failed_versioned_overwrite_keeps_live_tags() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("vb").await.unwrap();
+    backend.set_versioning("vb", true).await.unwrap();
+
+    put_bytes(&backend, "vb", "k", b"v1").await;
+    backend
+        .set_object_tags("vb", "k", &sample_tags())
+        .await
+        .unwrap();
+
+    crate::failpoints::set(
+        &backend.root,
+        "put:after-archive",
+        crate::failpoints::FailAction::Error(std::io::ErrorKind::StorageFull),
+    );
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(b"v2".to_vec()));
+    let result = backend.put_object("vb", "k", data, None).await;
+    crate::failpoints::clear(&backend.root, "put:after-archive");
+    assert!(result.is_err());
+
+    assert_eq!(
+        tag_pairs(backend.get_object_tags("vb", "k").await.unwrap()),
+        tag_pairs(sample_tags())
+    );
+}

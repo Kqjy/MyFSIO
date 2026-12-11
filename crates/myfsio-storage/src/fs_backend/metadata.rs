@@ -766,6 +766,33 @@ impl FsStorageBackend {
         Ok(())
     }
 
+    pub(super) fn write_metadata_with_tags_sync(
+        &self,
+        bucket_name: &str,
+        key: &str,
+        metadata: &HashMap<String, String>,
+        tags: Option<&Value>,
+    ) -> std::io::Result<()> {
+        let tags = tags.filter(|value| value.as_array().is_some_and(|items| !items.is_empty()));
+        let Some(tags) = tags else {
+            return self.write_metadata_sync(bucket_name, key, metadata);
+        };
+        let mut entry = HashMap::new();
+        let meta_value = serde_json::to_value(metadata).map_err(std::io::Error::other)?;
+        entry.insert("metadata".to_string(), meta_value);
+        entry.insert("tags".to_string(), tags.clone());
+        self.write_index_entry_sync(bucket_name, key, &entry)?;
+
+        let old_meta = self
+            .bucket_meta_root(bucket_name)
+            .join(format!("{}.meta.json", key));
+        if old_meta.exists() {
+            let _ = std::fs::remove_file(&old_meta);
+        }
+
+        Ok(())
+    }
+
     pub(super) fn stage_live_metadata_sync(
         &self,
         bucket_name: &str,

@@ -338,13 +338,6 @@ impl FsStorageBackend {
             if !Self::version_record_matches_key(&record, key) {
                 continue;
             }
-            if record
-                .get("is_delete_marker")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                continue;
-            }
             let version_id = record
                 .get("version_id")
                 .and_then(Value::as_str)
@@ -362,10 +355,20 @@ impl FsStorageBackend {
             candidates.push((archived_at, version_id, path, record));
         }
 
-        candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
-        let Some((_, version_id, manifest_path, record)) = candidates.into_iter().next() else {
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let Some((archived_at, version_id, manifest_path, record)) = candidates.into_iter().next()
+        else {
             return Ok(None);
         };
+
+        if record
+            .get("is_delete_marker")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.activate_delete_marker_sync(bucket_name, key, &version_id, archived_at)?;
+            return Ok(None);
+        }
 
         let (_, data_path) = self.version_record_paths(bucket_name, key, &version_id);
         if !data_path.is_file() {
@@ -400,7 +403,7 @@ impl FsStorageBackend {
                 }
             }
         }
-        self.write_metadata_sync(bucket_name, key, &meta)?;
+        self.write_metadata_with_tags_sync(bucket_name, key, &meta, record.get("tags"))?;
 
         Self::safe_unlink(&manifest_path)?;
         self.cleanup_empty_parents(&manifest_path, &self.bucket_versions_root(bucket_name));
@@ -412,6 +415,31 @@ impl FsStorageBackend {
             logical_size,
             delete_marker: false,
         }))
+    }
+
+    fn activate_delete_marker_sync(
+        &self,
+        bucket_name: &str,
+        key: &str,
+        version_id: &str,
+        last_modified: DateTime<Utc>,
+    ) -> std::io::Result<()> {
+        if self
+            .read_delete_marker_sync(bucket_name, key)
+            .is_some_and(|(active, _)| active == version_id)
+        {
+            return Ok(());
+        }
+        let marker_path = self.delete_marker_path(bucket_name, key);
+        if let Some(parent) = marker_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let marker_record = serde_json::json!({
+            "version_id": version_id,
+            "key": key,
+            "last_modified": last_modified.to_rfc3339(),
+        });
+        Self::atomic_write_json_sync(&marker_path, &marker_record, true)
     }
 
     pub(super) fn write_delete_marker_sync(

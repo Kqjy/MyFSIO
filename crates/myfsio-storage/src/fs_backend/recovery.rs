@@ -22,9 +22,12 @@ impl FsStorageBackend {
         bucket_name: &str,
         key: &str,
         previous_metadata: &HashMap<String, String>,
+        previous_tags: Option<&Value>,
         archived_version_id: Option<&str>,
     ) {
-        if let Err(err) = self.write_metadata_sync(bucket_name, key, previous_metadata) {
+        if let Err(err) =
+            self.write_metadata_with_tags_sync(bucket_name, key, previous_metadata, previous_tags)
+        {
             tracing::error!(
                 bucket = bucket_name,
                 key = key,
