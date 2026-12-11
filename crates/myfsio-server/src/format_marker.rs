@@ -198,15 +198,13 @@ pub fn enforce_format_marker(storage_root: &Path, active: &ActiveFormat) -> Resu
     let tmp_path = path.with_extension("json.tmp");
     let payload = serde_json::to_vec_pretty(&updated)
         .map_err(|err| format!("failed to serialize the format marker: {err}"))?;
-    std::fs::write(&tmp_path, payload)
-        .and_then(|()| std::fs::rename(&tmp_path, &path))
-        .map_err(|err| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!(
-                "failed to write the on-disk format marker {}: {err}",
-                path.display()
-            )
-        })?;
+    write_durably(&tmp_path, &path, &payload).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "failed to write the on-disk format marker {}: {err}",
+            path.display()
+        )
+    })?;
     tracing::info!(
         "On-disk format marker updated: format version {}, metadata layout '{}', multipart \
          layout '{}'",
@@ -214,6 +212,25 @@ pub fn enforce_format_marker(storage_root: &Path, active: &ActiveFormat) -> Resu
         updated.features.metadata.as_deref().unwrap_or("?"),
         updated.features.multipart.as_deref().unwrap_or("?")
     );
+    Ok(())
+}
+
+fn write_durably(tmp_path: &Path, path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(tmp_path)?;
+    file.write_all(payload)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(tmp_path, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 
