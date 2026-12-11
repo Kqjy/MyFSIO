@@ -194,7 +194,8 @@ impl crate::traits::StorageEngine for FsStorageBackend {
         let (obj, source) = self
             .snapshot_object_to_link_windowed(bucket, key, &link, Some(hint))
             .await?;
-        if start > obj.size {
+        if start > obj.size || (start == obj.size && obj.size > 0) {
+            source.discard().await;
             return Err(StorageError::InvalidRange);
         }
         let stream = source
@@ -498,7 +499,8 @@ impl crate::traits::StorageEngine for FsStorageBackend {
         let (obj, source) = self
             .snapshot_object_version_to_link_windowed(bucket, key, version_id, &link, Some(hint))
             .await?;
-        if start > obj.size {
+        if start > obj.size || (start == obj.size && obj.size > 0) {
+            source.discard().await;
             return Err(StorageError::InvalidRange);
         }
         let stream = source
@@ -639,6 +641,7 @@ impl crate::traits::StorageEngine for FsStorageBackend {
                         }
                         VersioningStatus::Disabled => false,
                     };
+                    let mut released_segment = None;
                     if should_archive {
                         if let Some(mutation) = self
                             .archive_current_version_sync(bucket, key, "delete")
@@ -653,14 +656,16 @@ impl crate::traits::StorageEngine for FsStorageBackend {
                         ) {
                             return Err(StorageError::ObjectLocked(message));
                         }
-                        if let Some(seg_id) = existing_meta.get(crate::segments::META_KEY_SEGMENTS)
-                        {
-                            self.release_segment_dir(bucket, seg_id);
-                        }
+                        released_segment = existing_meta
+                            .get(crate::segments::META_KEY_SEGMENTS)
+                            .cloned();
                     }
                     Self::safe_unlink(&path).map_err(StorageError::Io)?;
                     self.delete_metadata_sync(bucket, key)
                         .map_err(StorageError::Io)?;
+                    if let Some(seg_id) = released_segment {
+                        self.release_segment_dir(bucket, &seg_id);
+                    }
                     self.cleanup_empty_parents(&path, &bucket_path);
                 } else {
                     let stored_meta = self.read_metadata_sync(bucket, key);
@@ -714,9 +719,6 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             {
                 return Err(StorageError::ObjectLocked(message));
             }
-            if let Some(seg_id) = stored_meta.get(crate::segments::META_KEY_SEGMENTS) {
-                self.release_segment_dir(bucket, seg_id);
-            }
             Self::safe_unlink(&path).map_err(StorageError::Io)?;
             #[cfg(any(test, feature = "failpoints"))]
             if let Err(err) = crate::failpoints::hit(&self.root, "delete:before-meta-remove") {
@@ -724,6 +726,9 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             }
             self.delete_metadata_sync(bucket, key)
                 .map_err(StorageError::Io)?;
+            if let Some(seg_id) = stored_meta.get(crate::segments::META_KEY_SEGMENTS) {
+                self.release_segment_dir(bucket, seg_id);
+            }
 
             self.cleanup_empty_parents(&path, &bucket_path);
             self.invalidate_bucket_caches(bucket);
@@ -772,12 +777,12 @@ impl crate::traits::StorageEngine for FsStorageBackend {
                     #[cfg(any(test, feature = "failpoints"))]
                     crate::failpoints::hit(&self.root, "delete-version:metadata-remove")
                         .map_err(StorageError::Io)?;
-                    if let Some(seg_id) = metadata.get(crate::segments::META_KEY_SEGMENTS) {
-                        self.release_segment_dir(bucket, seg_id);
-                    }
                     Self::safe_unlink(&live_path).map_err(StorageError::Io)?;
                     self.delete_metadata_sync(bucket, key)
                         .map_err(StorageError::Io)?;
+                    if let Some(seg_id) = metadata.get(crate::segments::META_KEY_SEGMENTS) {
+                        self.release_segment_dir(bucket, seg_id);
+                    }
                     self.cleanup_empty_parents(&live_path, &bucket_path);
                     let version_mutations = self
                         .promote_latest_archived_to_live_sync(bucket, key)
@@ -869,14 +874,14 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             #[cfg(any(test, feature = "failpoints"))]
             crate::failpoints::hit(&self.root, "delete-version:metadata-remove")
                 .map_err(StorageError::Io)?;
+            Self::safe_unlink(&data_path).map_err(StorageError::Io)?;
+            Self::safe_unlink(&manifest_path).map_err(StorageError::Io)?;
             if let Some(seg_id) = version_record
                 .as_ref()
                 .and_then(|record| record.get("segment_id").and_then(Value::as_str))
             {
                 self.release_segment_dir(bucket, seg_id);
             }
-            Self::safe_unlink(&data_path).map_err(StorageError::Io)?;
-            Self::safe_unlink(&manifest_path).map_err(StorageError::Io)?;
             let versions_root = self.bucket_versions_root(bucket);
             self.cleanup_empty_parents(&manifest_path, &versions_root);
 

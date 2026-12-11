@@ -70,6 +70,12 @@ pub enum SnapshotSource {
 }
 
 impl SnapshotSource {
+    pub async fn discard(self) {
+        if let SnapshotSource::LinkedFile(path) = self {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+
     pub async fn into_range_stream(
         self,
         start: u64,
@@ -88,12 +94,17 @@ impl SnapshotSource {
         match self {
             SnapshotSource::LinkedFile(path) => {
                 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-                let mut file = tokio::fs::File::open(&path).await?;
-                tuning.apply(&mut file);
-                if start > 0 {
-                    file.seek(std::io::SeekFrom::Start(start)).await?;
+                let opened = async {
+                    let mut file = tokio::fs::File::open(&path).await?;
+                    tuning.apply(&mut file);
+                    if start > 0 {
+                        file.seek(std::io::SeekFrom::Start(start)).await?;
+                    }
+                    Ok::<_, std::io::Error>(file)
                 }
+                .await;
                 let _ = tokio::fs::remove_file(&path).await;
+                let file = opened?;
                 Ok(match len {
                     Some(n) => Box::pin(file.take(n)),
                     None => Box::pin(file),

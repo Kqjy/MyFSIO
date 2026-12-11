@@ -1759,3 +1759,47 @@ async fn concurrent_abort_and_complete_leave_clean_state() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_range_at_object_end_is_invalid_and_leaves_no_read_links() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("seg-bkt").await.unwrap();
+    let parts_data = segmented_parts();
+    let total = parts_data.concat().len() as u64;
+    seed_segmented_object(&backend, "seg-bkt", "v.bin", &parts_data).await;
+
+    for (start, len) in [(total, Some(1)), (total, None), (total + 10, Some(5))] {
+        let result = backend
+            .get_object_range("seg-bkt", "v.bin", start, len)
+            .await;
+        assert!(
+            matches!(result, Err(StorageError::InvalidRange)),
+            "start {start} len {len:?}"
+        );
+    }
+
+    backend.create_bucket("plain").await.unwrap();
+    backend
+        .put_object(
+            "plain",
+            "small.txt",
+            Box::pin(std::io::Cursor::new(b"hello".to_vec())),
+            None,
+        )
+        .await
+        .unwrap();
+    let result = backend
+        .get_object_range("plain", "small.txt", 9, Some(1))
+        .await;
+    assert!(matches!(result, Err(StorageError::InvalidRange)));
+
+    let leftover = std::fs::read_dir(backend.tmp_dir())
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("read-"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(leftover, 0);
+}
