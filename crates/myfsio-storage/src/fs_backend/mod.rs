@@ -418,6 +418,8 @@ pub struct FsStorageBackend {
     listing_full_builds: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     stats_full_walks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    listing_scan_hook: Mutex<Option<Box<dyn Fn(&FsStorageBackend, &str) + Send + Sync>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -507,6 +509,8 @@ impl FsStorageBackend {
             listing_full_builds: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             stats_full_walks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            listing_scan_hook: Mutex::new(None),
         };
         backend.ensure_system_roots();
         backend.canonical_root = std::fs::canonicalize(&backend.root).ok();

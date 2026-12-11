@@ -51,7 +51,11 @@ impl FsStorageBackend {
             self.cleanup_empty_parents(&manifest_path, &self.bucket_versions_root(bucket_name));
         }
         self.invalidate_bucket_caches(bucket_name);
-        self.update_listing_index_after_commit(bucket_name, key);
+        if archived_version_id.is_some() {
+            self.mark_listing_index_dirty_sync(bucket_name, &"rolled back an archived version");
+        } else {
+            self.update_listing_index_after_commit(bucket_name, key);
+        }
     }
 
     pub fn recover_staged_commits_sync(&self) -> std::io::Result<StagedCommitRecovery> {

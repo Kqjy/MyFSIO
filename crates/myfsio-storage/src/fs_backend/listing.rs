@@ -161,6 +161,10 @@ impl FsStorageBackend {
         bucket_name: &str,
     ) -> StorageResult<(Vec<ListingRecord>, ListingCounters)> {
         let entries = self.build_full_listing_entries_sync(bucket_name)?;
+        #[cfg(test)]
+        if let Some(hook) = self.listing_scan_hook.lock().as_ref() {
+            hook(self, bucket_name);
+        }
         let records = Self::listing_records(entries);
         let mut counters = self.build_version_counters_sync(bucket_name);
         counters.live_objects = records.len() as u64;
@@ -420,8 +424,8 @@ impl FsStorageBackend {
         }
         self.discard_listing_index_locked_sync(bucket_name);
 
-        self.bump_listing_rebuild_generation_locked(bucket_name);
         let (records, counters) = self.build_listing_records_and_counters_sync(bucket_name)?;
+        self.bump_listing_rebuild_generation_locked(bucket_name);
         let mut index = BucketListingIndex::from_records_with_counters(
             self.bucket_listing_dir(bucket_name),
             records,
@@ -447,8 +451,8 @@ impl FsStorageBackend {
         self.require_bucket(bucket)?;
         let rebuild_lock = self.get_list_rebuild_lock(bucket);
         let _rebuild_guard = rebuild_lock.lock();
-        self.bump_listing_rebuild_generation_locked(bucket);
         let (records, counters) = self.build_listing_records_and_counters_sync(bucket)?;
+        self.bump_listing_rebuild_generation_locked(bucket);
         let mut index = BucketListingIndex::from_records_with_counters(
             self.bucket_listing_dir(bucket),
             records,

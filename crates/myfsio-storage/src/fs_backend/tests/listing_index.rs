@@ -1569,3 +1569,81 @@ async fn test_versioned_commits_racing_rebuilds_keep_counters_exact() {
         .unwrap();
     assert_counter_equivalence(&backend, bucket);
 }
+
+#[tokio::test]
+async fn test_versioned_commit_captured_during_rebuild_scan_is_fenced() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = create_listing_backend(dir.path().to_path_buf(), true, 4096);
+    let bucket = "rebuild-scan-race";
+    backend.create_bucket(bucket).await.unwrap();
+    backend
+        .set_versioning_status(bucket, VersioningStatus::Enabled)
+        .await
+        .unwrap();
+    put_listing_object(&backend, bucket, "key", b"first").await;
+    put_listing_object(&backend, bucket, "key", b"second").await;
+
+    let captured = Arc::new(Mutex::new(None));
+    {
+        let captured = captured.clone();
+        *backend.listing_scan_hook.lock() = Some(Box::new(move |backend, bucket| {
+            *captured.lock() = Some(backend.listing_rebuild_generation(bucket));
+        }));
+    }
+    backend.rebuild_listing_index_sync(bucket).unwrap();
+    *backend.listing_scan_hook.lock() = None;
+    let generation_during_scan = captured.lock().take().unwrap();
+    assert_counter_equivalence(&backend, bucket);
+
+    let already_scanned = [crate::listing_index::VersionMutation {
+        version_id: "scanned".to_string(),
+        kind: crate::listing_index::VersionMutationKind::Archive,
+        logical_size: 5,
+        delete_marker: false,
+    }];
+    backend.update_listing_index_after_commit_with_versions(
+        bucket,
+        "key",
+        &already_scanned,
+        generation_during_scan,
+    );
+    assert!(backend.live_listing_counters_sync(bucket).is_none());
+    backend
+        .list_objects(bucket, &ListParams::default())
+        .await
+        .unwrap();
+    assert_counter_equivalence(&backend, bucket);
+}
+
+#[tokio::test]
+async fn test_rolled_back_archive_after_rebuild_keeps_counters_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = create_listing_backend(dir.path().to_path_buf(), true, 4096);
+    let bucket = "rollback-rebuild-race";
+    backend.create_bucket(bucket).await.unwrap();
+    backend
+        .set_versioning_status(bucket, VersioningStatus::Enabled)
+        .await
+        .unwrap();
+    put_listing_object(&backend, bucket, "key", b"first").await;
+    put_listing_object(&backend, bucket, "key", b"second").await;
+    let archived_version_id = backend
+        .list_object_versions(bucket, "key")
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .version_id;
+    backend.rebuild_listing_index_sync(bucket).unwrap();
+    assert_counter_equivalence(&backend, bucket);
+
+    let live_metadata = backend.read_metadata_sync(bucket, "key");
+    backend.rollback_failed_commit_sync(bucket, "key", &live_metadata, Some(&archived_version_id));
+    assert!(backend.live_listing_counters_sync(bucket).is_none());
+    backend
+        .list_objects(bucket, &ListParams::default())
+        .await
+        .unwrap();
+    assert_counter_equivalence(&backend, bucket);
+}
