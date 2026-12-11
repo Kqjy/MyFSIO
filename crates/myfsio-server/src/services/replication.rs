@@ -422,6 +422,15 @@ impl ReplicationFailureStore {
         })
     }
 
+    pub fn remove_for_action(&self, bucket: &str, object_key: &str, action: &str) -> bool {
+        self.mutate(bucket, |failures| {
+            let before = failures.len();
+            failures.retain(|f| !(f.object_key == object_key && f.action == action));
+            let changed = failures.len() != before;
+            (changed, changed)
+        })
+    }
+
     pub fn clear(&self, bucket: &str) {
         self.cache.lock().insert(bucket.to_string(), Vec::new());
         self.schedule_persistence(bucket, None);
@@ -572,6 +581,19 @@ impl ReplicationSource {
                 .await?,
             )),
         }
+    }
+}
+
+struct OutstandingLedgerGuard {
+    manager: Arc<ReplicationManager>,
+    bucket: String,
+    identity: LedgerKey,
+}
+
+impl Drop for OutstandingLedgerGuard {
+    fn drop(&mut self) {
+        self.manager
+            .release_outstanding(&self.bucket, &self.identity);
     }
 }
 
@@ -875,6 +897,11 @@ impl ReplicationManager {
         let rule_still_active = self.get_rule(&work.bucket).is_some_and(|current| {
             current.enabled && replication_rule_id(&current) == replication_rule_id(&work.rule)
         });
+        let _outstanding = OutstandingLedgerGuard {
+            manager: self.clone(),
+            bucket: work.bucket.clone(),
+            identity: work.ledger_identity.clone(),
+        };
         let outcome = if rule_still_active {
             self.replicate_task(
                 &work.bucket,
@@ -893,13 +920,30 @@ impl ReplicationManager {
             );
             ReplicateOutcome::Skipped
         };
-        self.release_outstanding(&work.bucket, &work.ledger_identity);
         if let Some(run) = work.run.as_ref() {
             *run.last_object.lock() = Some(work.key);
         }
         guard.complete(outcome);
     }
 
+    fn reserve_outstanding(
+        &self,
+        bucket: &str,
+        identity: &LedgerKey,
+        skip_if_outstanding: bool,
+    ) -> bool {
+        let mut outstanding = self.outstanding_ledger_work.lock();
+        let count = outstanding
+            .entry((bucket.to_string(), identity.clone()))
+            .or_insert(0);
+        if skip_if_outstanding && *count > 0 {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    #[cfg(test)]
     fn ledger_work_outstanding(&self, bucket: &str, identity: &LedgerKey) -> bool {
         self.outstanding_ledger_work
             .lock()
@@ -918,12 +962,19 @@ impl ReplicationManager {
     }
 
     fn enqueue_work(&self, work: ReplicationWork) -> bool {
+        self.reserve_outstanding(&work.bucket, &work.ledger_identity, false);
+        self.send_reserved_work(work)
+    }
+
+    fn enqueue_work_if_not_outstanding(&self, work: ReplicationWork) -> bool {
+        if !self.reserve_outstanding(&work.bucket, &work.ledger_identity, true) {
+            return false;
+        }
+        self.send_reserved_work(work)
+    }
+
+    fn send_reserved_work(&self, work: ReplicationWork) -> bool {
         self.queue_depth.fetch_add(1, Ordering::Relaxed);
-        *self
-            .outstanding_ledger_work
-            .lock()
-            .entry((work.bucket.clone(), work.ledger_identity.clone()))
-            .or_insert(0) += 1;
         match self.work_sender.try_send(work) {
             Ok(()) => true,
             Err(TrySendError::Full(work)) | Err(TrySendError::Closed(work)) => {
@@ -1128,10 +1179,7 @@ impl ReplicationManager {
             return;
         };
         for entry in entries {
-            if self.ledger_work_outstanding(&rule.bucket_name, &entry.identity) {
-                continue;
-            }
-            self.enqueue_work(ReplicationWork {
+            self.enqueue_work_if_not_outstanding(ReplicationWork {
                 bucket: rule.bucket_name.clone(),
                 key: entry.identity.key.clone(),
                 action: entry.identity.kind.action().to_string(),
@@ -1933,6 +1981,7 @@ impl ReplicationManager {
                     object_key
                 );
                 self.ack_ledger_entry(bucket, ledger_identity);
+                self.failures.remove_for_action(bucket, object_key, action);
                 return ReplicateOutcome::Skipped;
             }
         }
@@ -2039,7 +2088,8 @@ impl ReplicationManager {
                 Err(
                     myfsio_storage::error::StorageError::ObjectNotFound { .. }
                     | myfsio_storage::error::StorageError::DeleteMarker { .. }
-                    | myfsio_storage::error::StorageError::ObjectCorrupted { .. },
+                    | myfsio_storage::error::StorageError::ObjectCorrupted { .. }
+                    | myfsio_storage::error::StorageError::BucketNotFound(_),
                 ) => {
                     tracing::warn!(
                         "Replication skipped for {}/{}: source object no longer exists",
@@ -2047,6 +2097,7 @@ impl ReplicationManager {
                         object_key
                     );
                     self.ack_ledger_entry(bucket, ledger_identity);
+                    self.failures.remove_for_action(bucket, object_key, action);
                     return ReplicateOutcome::Skipped;
                 }
                 Err(error) => {
@@ -4342,6 +4393,175 @@ mod tests {
             panic!("ledger missing");
         };
         assert!(entries.is_empty());
+    }
+
+    fn test_failure(bucket: &str, key: &str, action: &str) -> ReplicationFailure {
+        ReplicationFailure {
+            object_key: key.to_string(),
+            error_message: "boom".to_string(),
+            timestamp: 0.0,
+            failure_count: 1,
+            bucket_name: bucket.to_string(),
+            action: action.to_string(),
+            last_error_code: None,
+            pending_upload_id: None,
+            pending_source_size: None,
+            pending_source_etag: None,
+            pending_part_size: None,
+            permanent: false,
+        }
+    }
+
+    fn pending_ledger_len(manager: &ReplicationManager, rule: &ReplicationRule) -> usize {
+        match manager
+            .ledger
+            .load(&rule.bucket_name, Some(&replication_rule_id(rule)))
+            .unwrap()
+        {
+            LoadResult::Loaded(entries) => entries.len(),
+            _ => 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_outstanding_guard_releases_reservation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = Arc::new(build_test_manager_at(tmp.path()));
+        let identity = LedgerKey {
+            rule_id: "rule".to_string(),
+            key: "key".to_string(),
+            generation: "g".to_string(),
+            kind: ReplicationOpKind::Put,
+        };
+        assert!(manager.reserve_outstanding("bucket", &identity, true));
+        assert!(!manager.reserve_outstanding("bucket", &identity, true));
+        let guard = OutstandingLedgerGuard {
+            manager: manager.clone(),
+            bucket: "bucket".to_string(),
+            identity: identity.clone(),
+        };
+        drop(guard);
+        assert!(!manager.ledger_work_outstanding("bucket", &identity));
+    }
+
+    #[tokio::test]
+    async fn poisoned_source_acks_its_ledger_entry_and_clears_write_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = build_test_manager_at(tmp.path());
+        let rule = test_rule("bucket");
+        put_pending_object(&manager, "bucket", "key").await;
+        manager.set_rule(rule.clone()).unwrap();
+        let entry = manager
+            .prepare_ledger_entry("bucket", "key", &rule, ReplicationOpKind::Put, None)
+            .await
+            .unwrap();
+        manager
+            .failures
+            .add("bucket", test_failure("bucket", "key", "write"));
+        let mut metadata = manager
+            .storage
+            .get_object_metadata("bucket", "key")
+            .await
+            .unwrap();
+        metadata.insert(
+            myfsio_storage::fs_backend::META_KEY_CORRUPTED.to_string(),
+            "true".to_string(),
+        );
+        manager
+            .storage
+            .put_object_metadata("bucket", "key", &metadata)
+            .await
+            .unwrap();
+        let connection = manager.connections.get("connection").unwrap();
+        assert_eq!(
+            manager
+                .replicate_task(
+                    "bucket",
+                    "key",
+                    &rule,
+                    &connection,
+                    "write",
+                    &entry.identity
+                )
+                .await,
+            ReplicateOutcome::Skipped
+        );
+        assert_eq!(pending_ledger_len(&manager, &rule), 0);
+        assert!(manager.failures.get("bucket", "key").is_none());
+    }
+
+    #[tokio::test]
+    async fn healer_clears_failed_write_whose_source_was_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = build_test_manager_at(tmp.path());
+        let mut rule = test_rule("bucket");
+        rule.sync_deletions = false;
+        put_pending_object(&manager, "bucket", "key").await;
+        manager.set_rule(rule.clone()).unwrap();
+        manager
+            .failures
+            .add("bucket", test_failure("bucket", "key", "write"));
+        manager
+            .storage
+            .delete_object("bucket", "key")
+            .await
+            .unwrap();
+        let entry = manager
+            .prepare_ledger_entry("bucket", "key", &rule, ReplicationOpKind::Put, None)
+            .await
+            .unwrap();
+        let connection = manager.connections.get("connection").unwrap();
+        assert_eq!(
+            manager
+                .replicate_task(
+                    "bucket",
+                    "key",
+                    &rule,
+                    &connection,
+                    "write",
+                    &entry.identity
+                )
+                .await,
+            ReplicateOutcome::Skipped
+        );
+        assert!(manager.failures.get("bucket", "key").is_none());
+        manager.heal_once(10).await;
+        assert_eq!(pending_ledger_len(&manager, &rule), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_skipped_write_preserves_queued_delete_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = build_test_manager_at(tmp.path());
+        let rule = test_rule("bucket");
+        put_pending_object(&manager, "bucket", "key").await;
+        manager.set_rule(rule.clone()).unwrap();
+        let entry = manager
+            .prepare_ledger_entry("bucket", "key", &rule, ReplicationOpKind::Put, None)
+            .await
+            .unwrap();
+        manager
+            .storage
+            .delete_object("bucket", "key")
+            .await
+            .unwrap();
+        manager.failures.record_queued_delete("bucket", "key");
+        let connection = manager.connections.get("connection").unwrap();
+        assert_eq!(
+            manager
+                .replicate_task(
+                    "bucket",
+                    "key",
+                    &rule,
+                    &connection,
+                    "write",
+                    &entry.identity
+                )
+                .await,
+            ReplicateOutcome::Skipped
+        );
+        let failure = manager.failures.get("bucket", "key").expect("delete kept");
+        assert_eq!(failure.action, "delete");
     }
 
     #[test]
