@@ -596,6 +596,7 @@ impl crate::traits::StorageEngine for FsStorageBackend {
     ) -> StorageResult<DeleteOutcome> {
         run_blocking(|| {
             let _guard = self.get_object_lock(bucket, key).write();
+            let listing_generation = self.listing_rebuild_generation(bucket);
             let bucket_path = self.require_bucket(bucket)?;
             let path = self.object_path(bucket, key)?;
             let bucket_config = self.read_bucket_config_sync(bucket);
@@ -682,6 +683,7 @@ impl crate::traits::StorageEngine for FsStorageBackend {
                     bucket,
                     key,
                     &version_mutations,
+                    listing_generation,
                 );
                 return Ok(DeleteOutcome {
                     version_id: Some(dm_version_id),
@@ -743,6 +745,7 @@ impl crate::traits::StorageEngine for FsStorageBackend {
     ) -> StorageResult<DeleteOutcome> {
         run_blocking(|| {
             let _guard = self.lock_object_and_ancestors_write(bucket, key);
+            let listing_generation = self.listing_rebuild_generation(bucket);
             let bucket_path = self.require_bucket(bucket)?;
             self.validate_key(key)?;
             self.guard_versioned_key_casing(bucket, key)?;
@@ -786,6 +789,7 @@ impl crate::traits::StorageEngine for FsStorageBackend {
                         bucket,
                         key,
                         &version_mutations,
+                        listing_generation,
                     );
                     return Ok(DeleteOutcome {
                         version_id: Some(version_id.to_string()),
@@ -896,7 +900,12 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             }
 
             self.invalidate_bucket_caches(bucket);
-            self.update_listing_index_after_commit_with_versions(bucket, key, &version_mutations);
+            self.update_listing_index_after_commit_with_versions(
+                bucket,
+                key,
+                &version_mutations,
+                listing_generation,
+            );
             Ok(DeleteOutcome {
                 version_id: Some(version_id.to_string()),
                 is_delete_marker,

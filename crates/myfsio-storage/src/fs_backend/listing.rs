@@ -14,6 +14,20 @@ impl FsStorageBackend {
             .clone()
     }
 
+    pub(super) fn listing_rebuild_generation(&self, bucket_name: &str) -> u64 {
+        self.listing_rebuild_generations
+            .get(bucket_name)
+            .map(|entry| *entry.value())
+            .unwrap_or(0)
+    }
+
+    fn bump_listing_rebuild_generation_locked(&self, bucket_name: &str) {
+        *self
+            .listing_rebuild_generations
+            .entry(bucket_name.to_string())
+            .or_insert(0) += 1;
+    }
+
     pub(super) fn build_full_listing_entries_sync(
         &self,
         bucket_name: &str,
@@ -274,7 +288,8 @@ impl FsStorageBackend {
     }
 
     pub(super) fn update_listing_index_after_commit(&self, bucket_name: &str, key: &str) {
-        self.update_listing_index_after_commit_with_versions(bucket_name, key, &[]);
+        let generation = self.listing_rebuild_generation(bucket_name);
+        self.update_listing_index_after_commit_with_versions(bucket_name, key, &[], generation);
     }
 
     pub(super) fn update_listing_index_after_commit_with_versions(
@@ -282,6 +297,7 @@ impl FsStorageBackend {
         bucket_name: &str,
         key: &str,
         version_mutations: &[VersionMutation],
+        captured_generation: u64,
     ) {
         if !self.listing_index_enabled {
             return;
@@ -295,6 +311,17 @@ impl FsStorageBackend {
         };
         let rebuild_lock = self.get_list_rebuild_lock(bucket_name);
         let _rebuild_guard = rebuild_lock.lock();
+        if !version_mutations.is_empty()
+            && self.listing_rebuild_generation(bucket_name) != captured_generation
+        {
+            tracing::debug!(
+                bucket = bucket_name,
+                key = key,
+                "listing index rebuilt during a versioned commit; discarding to avoid double-counting"
+            );
+            self.discard_listing_index_locked_sync(bucket_name);
+            return;
+        }
         let index = match self
             .listing_indexes
             .get(bucket_name)
@@ -393,6 +420,7 @@ impl FsStorageBackend {
         }
         self.discard_listing_index_locked_sync(bucket_name);
 
+        self.bump_listing_rebuild_generation_locked(bucket_name);
         let (records, counters) = self.build_listing_records_and_counters_sync(bucket_name)?;
         let mut index = BucketListingIndex::from_records_with_counters(
             self.bucket_listing_dir(bucket_name),
@@ -419,6 +447,7 @@ impl FsStorageBackend {
         self.require_bucket(bucket)?;
         let rebuild_lock = self.get_list_rebuild_lock(bucket);
         let _rebuild_guard = rebuild_lock.lock();
+        self.bump_listing_rebuild_generation_locked(bucket);
         let (records, counters) = self.build_listing_records_and_counters_sync(bucket)?;
         let mut index = BucketListingIndex::from_records_with_counters(
             self.bucket_listing_dir(bucket),

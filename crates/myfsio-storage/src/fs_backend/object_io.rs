@@ -517,6 +517,7 @@ impl FsStorageBackend {
         let new_segments = metadata
             .as_ref()
             .and_then(|meta| meta.get(crate::segments::META_KEY_SEGMENTS).cloned());
+        let listing_generation = self.listing_rebuild_generation(bucket_name);
         self.require_bucket(bucket_name)?;
         let bucket_root = self.bucket_path(bucket_name);
         if !self.verify_disk_casing(&self.object_live_path(bucket_name, key))? {
@@ -889,7 +890,12 @@ impl FsStorageBackend {
         if versioning_status.is_active() {
             self.clear_delete_marker_sync(bucket_name, key);
         }
-        self.update_listing_index_after_commit_with_versions(bucket_name, key, &version_mutations);
+        self.update_listing_index_after_commit_with_versions(
+            bucket_name,
+            key,
+            &version_mutations,
+            listing_generation,
+        );
 
         let lm = Utc
             .timestamp_opt(mtime as i64, ((mtime % 1.0) * 1_000_000_000.0) as u32)

@@ -1482,3 +1482,90 @@ fn test_listing_index_invalidate_drops_unfinished_seal() {
     index.request_compaction_retry();
     assert!(index.seal_for_compaction().unwrap().is_none());
 }
+
+#[tokio::test]
+async fn test_versioned_commit_after_concurrent_rebuild_does_not_double_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = create_listing_backend(dir.path().to_path_buf(), true, 4096);
+    let bucket = "rebuild-race";
+    backend.create_bucket(bucket).await.unwrap();
+    backend
+        .set_versioning_status(bucket, VersioningStatus::Enabled)
+        .await
+        .unwrap();
+    put_listing_object(&backend, bucket, "key", b"first").await;
+    put_listing_object(&backend, bucket, "key", b"second").await;
+    backend.rebuild_listing_index_sync(bucket).unwrap();
+    assert_counter_equivalence(&backend, bucket);
+
+    let stale_generation = backend.listing_rebuild_generation(bucket);
+    put_listing_object(&backend, bucket, "key", b"third").await;
+    backend.rebuild_listing_index_sync(bucket).unwrap();
+    let replayed = [crate::listing_index::VersionMutation {
+        version_id: "replayed".to_string(),
+        kind: crate::listing_index::VersionMutationKind::Archive,
+        logical_size: 6,
+        delete_marker: false,
+    }];
+    backend.update_listing_index_after_commit_with_versions(
+        bucket,
+        "key",
+        &replayed,
+        stale_generation,
+    );
+    assert!(backend.live_listing_counters_sync(bucket).is_none());
+    backend
+        .list_objects(bucket, &ListParams::default())
+        .await
+        .unwrap();
+    assert_counter_equivalence(&backend, bucket);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_versioned_commits_racing_rebuilds_keep_counters_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(create_listing_backend(dir.path().to_path_buf(), true, 4096));
+    let bucket = "rebuild-race-threads";
+    backend.create_bucket(bucket).await.unwrap();
+    backend
+        .set_versioning_status(bucket, VersioningStatus::Enabled)
+        .await
+        .unwrap();
+    backend.rebuild_listing_index_sync(bucket).unwrap();
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rebuilder = {
+        let backend = backend.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                backend.rebuild_listing_index_sync(bucket).unwrap();
+            }
+        })
+    };
+    let mut writers = Vec::new();
+    for worker in 0..4 {
+        let backend = backend.clone();
+        writers.push(tokio::spawn(async move {
+            for step in 0..25 {
+                let key = format!("key-{}", worker);
+                if step % 5 == 4 {
+                    backend.delete_object(bucket, &key).await.unwrap();
+                } else {
+                    let body = vec![b'a' + step as u8; step + 1];
+                    put_listing_object(&backend, bucket, &key, &body).await;
+                }
+            }
+        }));
+    }
+    for writer in writers {
+        writer.await.unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    rebuilder.join().unwrap();
+    backend
+        .list_objects(bucket, &ListParams::default())
+        .await
+        .unwrap();
+    assert_counter_equivalence(&backend, bucket);
+}
