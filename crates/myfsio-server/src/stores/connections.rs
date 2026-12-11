@@ -220,43 +220,45 @@ impl ConnectionStore {
     }
 
     pub fn add(&self, connection: RemoteConnection) -> std::io::Result<()> {
-        {
-            let mut guard = self.inner.write();
-            if let Some(existing) = guard.iter_mut().find(|c| c.id == connection.id) {
-                *existing = connection;
-            } else {
-                guard.push(connection);
-            }
+        let mut guard = self.inner.write();
+        let mut updated = guard.clone();
+        if let Some(existing) = updated.iter_mut().find(|c| c.id == connection.id) {
+            *existing = connection;
+        } else {
+            updated.push(connection);
         }
-        self.save()
+        self.save(&updated)?;
+        *guard = updated;
+        Ok(())
     }
 
     pub fn delete(&self, id: &str) -> std::io::Result<bool> {
-        let removed = {
-            let mut guard = self.inner.write();
-            let before = guard.len();
-            guard.retain(|c| c.id != id);
-            guard.len() != before
-        };
-        if removed {
-            self.save()?;
+        let mut guard = self.inner.write();
+        let mut updated = guard.clone();
+        updated.retain(|c| c.id != id);
+        if updated.len() == guard.len() {
+            return Ok(false);
         }
-        Ok(removed)
+        self.save(&updated)?;
+        *guard = updated;
+        Ok(true)
     }
 
-    fn save(&self) -> std::io::Result<()> {
+    fn save(&self, connections: &[RemoteConnection]) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut snapshot = self.inner.read().clone();
+        let mut snapshot = connections.to_vec();
         for conn in &mut snapshot {
-            if !conn.secret_key.starts_with(ENCRYPTED_PREFIX) {
-                if let Ok(token) =
-                    myfsio_auth::fernet::encrypt(&self.encryption_key, conn.secret_key.as_bytes())
-                {
-                    conn.secret_key = format!("{}{}", ENCRYPTED_PREFIX, token);
-                }
-            }
+            let token =
+                myfsio_auth::fernet::encrypt(&self.encryption_key, conn.secret_key.as_bytes())
+                    .map_err(|err| {
+                        std::io::Error::other(format!(
+                            "failed to encrypt secret for connection {}: {}",
+                            conn.id, err
+                        ))
+                    })?;
+            conn.secret_key = format!("{}{}", ENCRYPTED_PREFIX, token);
         }
         let bytes = serde_json::to_vec_pretty(&snapshot)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -438,6 +440,69 @@ mod tests {
 
         let reopened = ConnectionStore::new(dir.path());
         assert_eq!(reopened.get("c1").unwrap().secret_key, "super-secret");
+    }
+
+    #[test]
+    fn secret_with_encrypted_prefix_is_still_encrypted_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConnectionStore::new(dir.path());
+        store
+            .add(sample_connection("c1", "enc:plain-looking"))
+            .unwrap();
+
+        let stored = std::fs::read_to_string(
+            dir.path()
+                .join(".myfsio.sys")
+                .join("config")
+                .join("connections.json"),
+        )
+        .unwrap();
+        assert!(!stored.contains("plain-looking"));
+
+        let reopened = ConnectionStore::new(dir.path());
+        assert_eq!(reopened.get("c1").unwrap().secret_key, "enc:plain-looking");
+    }
+
+    #[test]
+    fn encryption_failure_fails_closed_without_writing_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ConnectionStore::new(dir.path());
+        store.encryption_key = "not-a-valid-key".to_string();
+
+        assert!(store.add(sample_connection("c1", "super-secret")).is_err());
+        assert!(store.get("c1").is_none());
+        let path = dir
+            .path()
+            .join(".myfsio.sys")
+            .join("config")
+            .join("connections.json");
+        assert!(
+            !path.exists()
+                || !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("super-secret")
+        );
+    }
+
+    #[test]
+    fn concurrent_adds_are_all_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ConnectionStore::new(dir.path()));
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    store
+                        .add(sample_connection(&format!("c{i}"), "secret"))
+                        .unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let reopened = ConnectionStore::new(dir.path());
+        assert_eq!(reopened.list().len(), 16);
     }
 
     #[test]
