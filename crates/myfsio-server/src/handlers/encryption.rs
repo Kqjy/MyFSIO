@@ -333,11 +333,10 @@ pub(super) fn extract_sse_c_key(headers: &HeaderMap) -> Result<Option<Vec<u8>>, 
 }
 
 pub(super) fn require_sse_c_key_for_object(
-    state: &AppState,
     meta: &myfsio_common::types::ObjectMeta,
     headers: &HeaderMap,
 ) -> Result<(), Response> {
-    if state.encryption.is_some() && object_read::requires_customer_key(meta) {
+    if object_read::requires_customer_key(meta) {
         require_sse_c_key_match(headers, &meta.internal_metadata)?;
     }
     Ok(())

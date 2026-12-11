@@ -503,7 +503,7 @@ pub async fn get_object(
             Err(e) => return storage_err_response(e),
         };
 
-    if let Err(resp) = require_sse_c_key_for_object(&state, &snapshot.meta, &headers) {
+    if let Err(resp) = require_sse_c_key_for_object(&snapshot.meta, &headers) {
         snapshot.discard().await;
         return resp;
     }

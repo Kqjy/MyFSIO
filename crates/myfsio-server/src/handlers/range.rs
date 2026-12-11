@@ -45,7 +45,7 @@ pub(super) async fn serve_range_from_snapshot(
     headers: &HeaderMap,
     parts_count: Option<u32>,
 ) -> Response {
-    if let Err(resp) = require_sse_c_key_for_object(state, &snapshot.meta, headers) {
+    if let Err(resp) = require_sse_c_key_for_object(&snapshot.meta, headers) {
         snapshot.discard().await;
         return resp;
     }

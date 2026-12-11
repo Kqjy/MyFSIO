@@ -22728,6 +22728,183 @@ async fn test_sse_c_key_checked_before_preconditions_and_sse_c_headers_returned(
     );
     copy.headers_mut()
         .insert("x-amz-copy-source-if-match", "\"nope\"".parse().unwrap());
-    let resp = tower::ServiceExt::oneshot(app, copy).await.unwrap();
+    let resp = tower::ServiceExt::oneshot(app.clone(), copy).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let wrong_key = [0x62u8; 32];
+    for (method, range) in [
+        (Method::GET, None),
+        (Method::HEAD, None),
+        (Method::GET, Some("bytes=0-9")),
+    ] {
+        let mut req = sse_c_request(method.clone(), &uri, Some(&wrong_key), Body::empty());
+        req.headers_mut()
+            .insert("if-none-match", etag.parse().unwrap());
+        if let Some(r) = range {
+            req.headers_mut().insert("range", r.parse().unwrap());
+        }
+        let resp = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {range:?}");
+        assert!(resp.headers().get("etag").is_none());
+    }
+
+    for (method, range) in [
+        (Method::GET, None),
+        (Method::HEAD, None),
+        (Method::GET, Some("bytes=0-9")),
+    ] {
+        let mut req = sse_c_request(method.clone(), &uri, Some(&key), Body::empty());
+        if let Some(r) = range {
+            req.headers_mut().insert("range", r.parse().unwrap());
+        }
+        let resp = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+        assert_eq!(
+            resp.headers()
+                .get("x-amz-server-side-encryption-customer-algorithm")
+                .unwrap(),
+            "AES256",
+            "{method} {range:?}"
+        );
+    }
+
+    let mut copy = copy_source_sse_c_request(
+        Method::PUT,
+        &format!("/{bucket}/copied.bin"),
+        &format!("{bucket}/secret.bin"),
+        Some(&wrong_key),
+    );
+    copy.headers_mut()
+        .insert("x-amz-copy-source-if-match", "\"nope\"".parse().unwrap());
+    let resp = tower::ServiceExt::oneshot(app.clone(), copy).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let mut copy = copy_source_sse_c_request(
+        Method::PUT,
+        &format!("/{bucket}/copied.bin"),
+        &format!("{bucket}/secret.bin"),
+        Some(&key),
+    );
+    let (dst_key_b64, dst_md5_b64) = sse_c_triplet(&key);
+    for (name, value) in [
+        ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+        (
+            "x-amz-server-side-encryption-customer-key",
+            dst_key_b64.as_str(),
+        ),
+        (
+            "x-amz-server-side-encryption-customer-key-MD5",
+            dst_md5_b64.as_str(),
+        ),
+    ] {
+        copy.headers_mut().insert(name, value.parse().unwrap());
+    }
+    let resp = tower::ServiceExt::oneshot(app, copy).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("x-amz-server-side-encryption").is_none());
+    assert_eq!(
+        resp.headers()
+            .get("x-amz-server-side-encryption-customer-algorithm")
+            .unwrap(),
+        "AES256"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-amz-server-side-encryption-customer-key-MD5")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        key_md5
+    );
+}
+
+#[tokio::test]
+async fn test_sse_c_multipart_key_checked_before_zero_byte_part_and_part_copy_preconditions() {
+    let (app, _tmp) = test_app_sse_c().await;
+    let app = app.into_service();
+    let key = [0x71u8; 32];
+    let wrong_key = [0x72u8; 32];
+    let (_, key_md5) = sse_c_triplet(&key);
+    let bucket = "ssec-mpu-precond";
+    tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(Method::PUT, &format!("/{bucket}"), Body::empty()),
+    )
+    .await
+    .unwrap();
+    let part1: Vec<u8> = (0..40000u32).map(|i| (i % 251) as u8).collect();
+    put_sse_c_multipart_object(&app, bucket, "src.bin", &key, &[part1, Vec::new()]).await;
+    let part_uri = format!("/{bucket}/src.bin?partNumber=2");
+
+    for method in [Method::GET, Method::HEAD] {
+        let resp = tower::ServiceExt::oneshot(
+            app.clone(),
+            sse_c_request(method.clone(), &part_uri, None, Body::empty()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{method}");
+
+        let resp = tower::ServiceExt::oneshot(
+            app.clone(),
+            sse_c_request(method.clone(), &part_uri, Some(&wrong_key), Body::empty()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method}");
+
+        let resp = tower::ServiceExt::oneshot(
+            app.clone(),
+            sse_c_request(method.clone(), &part_uri, Some(&key), Body::empty()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT, "{method}");
+        assert!(resp.headers().get("x-amz-server-side-encryption").is_none());
+        assert_eq!(
+            resp.headers()
+                .get("x-amz-server-side-encryption-customer-algorithm")
+                .unwrap(),
+            "AES256"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-amz-server-side-encryption-customer-key-MD5")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            key_md5
+        );
+    }
+
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(
+            Method::POST,
+            &format!("/{bucket}/dst.bin?uploads"),
+            Body::empty(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let upload_id = extract_upload_id(&String::from_utf8(body_bytes(resp).await).unwrap());
+    let dst_uri = format!("/{bucket}/dst.bin?uploadId={upload_id}&partNumber=1");
+    let source = format!("/{bucket}/src.bin");
+
+    for (copy_key, expected) in [
+        (None, StatusCode::BAD_REQUEST),
+        (Some(&wrong_key), StatusCode::FORBIDDEN),
+    ] {
+        let mut req = copy_source_sse_c_request(Method::PUT, &dst_uri, &source, copy_key);
+        req.headers_mut()
+            .insert("x-amz-copy-source-if-match", "\"nope\"".parse().unwrap());
+        let resp = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+        assert_eq!(resp.status(), expected);
+    }
+
+    let mut req = copy_source_sse_c_request(Method::PUT, &dst_uri, &source, Some(&key));
+    req.headers_mut()
+        .insert("x-amz-copy-source-if-match", "\"nope\"".parse().unwrap());
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
 }

@@ -146,12 +146,14 @@ pub(super) fn build_part_response_headers(
             .unwrap(),
     );
     headers.insert("accept-ranges", "bytes".parse().unwrap());
-    if let Some(enc_info) =
-        myfsio_crypto::encryption::EncryptionMetadata::from_metadata(&meta.internal_metadata)
-    {
-        if let Ok(alg) = enc_info.algorithm.as_str().parse() {
-            headers.insert("x-amz-server-side-encryption", alg);
-        }
+    let enc_info =
+        myfsio_crypto::encryption::EncryptionMetadata::from_metadata(&meta.internal_metadata);
+    apply_sse_algorithm_header(
+        &mut headers,
+        &meta.internal_metadata,
+        enc_info.as_ref().map(|info| info.algorithm.as_str()),
+    );
+    if let Some(enc_info) = enc_info {
         if let Some(ref kid) = enc_info.kms_key_id {
             if let Ok(value) = kid.parse() {
                 headers.insert("x-amz-server-side-encryption-aws-kms-key-id", value);
