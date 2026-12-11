@@ -72,19 +72,20 @@ pub(crate) use common::{
 };
 use copy_delete::{copy_object_handler, delete_objects_handler, object_attributes_handler};
 use encryption::{
-    apply_stored_encryption_headers, apply_stored_kms_key_header, apply_stored_response_headers,
-    compute_plaintext_md5, constant_time_eq, encryption_failure_response, extract_sse_c_key,
+    apply_sse_algorithm_header, apply_stored_encryption_headers, apply_stored_kms_key_header,
+    apply_stored_response_headers, compute_plaintext_md5, constant_time_eq,
+    encryption_failure_response, extract_sse_c_key, is_sse_c_metadata,
     require_sse_c_key_for_object, require_sse_c_key_match, resolve_copy_source_sse_c_key,
     resolve_encryption_context, sse_c_key_md5, strip_storage_managed_keys, validate_kms_key_usable,
     validate_sse_request, SSE_C_KEY_MD5_META,
 };
 use multipart::{
     abort_multipart_handler, acquire_disk_read_permit, acquire_disk_write_permit,
-    admit_upload_stream, attach_read_permit, build_part_response_headers,
-    complete_multipart_handler, decrypt_mpu_sse_c_to_file, head_mpu_sse_c,
-    initiate_multipart_handler, list_multipart_uploads_handler, list_parts_handler, mpu_is_sse_c,
-    resolve_part_view, serve_mpu_sse_c, strip_mpu_sse_c_metadata, upload_part_copy_handler,
-    upload_part_handler_with_chunking,
+    admit_upload_stream, apply_sse_c_response_headers, attach_read_permit,
+    build_part_response_headers, complete_multipart_handler, decrypt_mpu_sse_c_to_file,
+    head_mpu_sse_c, initiate_multipart_handler, list_multipart_uploads_handler, list_parts_handler,
+    mpu_is_sse_c, resolve_part_view, serve_mpu_sse_c, strip_mpu_sse_c_metadata,
+    upload_part_copy_handler, upload_part_handler_with_chunking,
 };
 pub use object::{delete_object, get_object, head_object, post_object, put_object};
 pub use object_headers::ObjectQuery;

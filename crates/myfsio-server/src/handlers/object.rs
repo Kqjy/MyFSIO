@@ -334,9 +334,10 @@ pub async fn put_object(
                 resp_headers.insert("x-amz-version-id", value);
             }
         }
-        resp_headers.insert(
-            "x-amz-server-side-encryption",
-            enc_ctx.algorithm.as_str().parse().unwrap(),
+        apply_sse_algorithm_header(
+            &mut resp_headers,
+            &meta.internal_metadata,
+            Some(enc_ctx.algorithm.as_str()),
         );
         apply_stored_response_headers(&mut resp_headers, &meta.internal_metadata);
         apply_stored_checksum_headers(&mut resp_headers, &meta.internal_metadata);
@@ -502,6 +503,11 @@ pub async fn get_object(
             Err(e) => return storage_err_response(e),
         };
 
+    if let Err(resp) = require_sse_c_key_for_object(&state, &snapshot.meta, &headers) {
+        snapshot.discard().await;
+        return resp;
+    }
+
     if mpu_is_sse_c(&snapshot.meta.internal_metadata) {
         if let Some(resp) = evaluate_get_preconditions(&headers, &snapshot.meta) {
             snapshot.discard().await;
@@ -557,11 +563,6 @@ pub async fn get_object(
         return resp;
     }
 
-    if let Err(resp) = require_sse_c_key_for_object(&state, &snapshot.meta, &headers) {
-        snapshot.discard().await;
-        return resp;
-    }
-
     let verification_target = version_id
         .is_none()
         .then_some((bucket.as_str(), key.as_str()));
@@ -594,9 +595,7 @@ pub async fn get_object(
             .unwrap(),
     );
     resp_headers.insert("accept-ranges", "bytes".parse().unwrap());
-    if let Some(alg) = enc_header {
-        resp_headers.insert("x-amz-server-side-encryption", alg.parse().unwrap());
-    }
+    apply_sse_algorithm_header(&mut resp_headers, &meta.internal_metadata, enc_header);
     apply_stored_kms_key_header(&mut resp_headers, &meta.internal_metadata);
     apply_stored_response_headers(&mut resp_headers, &meta.internal_metadata);
     if checksum_mode_enabled(&headers) {
@@ -837,6 +836,12 @@ pub async fn head_object(
 
     match result {
         Ok(meta) => {
+            if is_sse_c_metadata(&meta.internal_metadata) {
+                if let Err(resp) = require_sse_c_key_match(&headers, &meta.internal_metadata) {
+                    return resp;
+                }
+            }
+
             if let Some(resp) = evaluate_get_preconditions(&headers, &meta) {
                 return resp;
             }
@@ -848,13 +853,6 @@ pub async fn head_object(
             let enc_info = myfsio_crypto::encryption::EncryptionMetadata::from_metadata(
                 &meta.internal_metadata,
             );
-            if let Some(ref info) = enc_info {
-                if info.algorithm == "AES256" && info.encrypted_data_key.is_none() {
-                    if let Err(resp) = require_sse_c_key_match(&headers, &meta.internal_metadata) {
-                        return resp;
-                    }
-                }
-            }
 
             let part_view = match query.part_number {
                 Some(n) => match resolve_part_view(&meta, n) {
@@ -890,9 +888,11 @@ pub async fn head_object(
             );
             headers.insert("accept-ranges", "bytes".parse().unwrap());
             if let Some(ref enc_info) = enc_info {
-                if let Ok(alg) = enc_info.algorithm.as_str().parse() {
-                    headers.insert("x-amz-server-side-encryption", alg);
-                }
+                apply_sse_algorithm_header(
+                    &mut headers,
+                    &meta.internal_metadata,
+                    Some(enc_info.algorithm.as_str()),
+                );
                 if let Some(ref kid) = enc_info.kms_key_id {
                     if let Ok(value) = kid.parse() {
                         headers.insert("x-amz-server-side-encryption-aws-kms-key-id", value);

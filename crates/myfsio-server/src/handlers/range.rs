@@ -45,6 +45,11 @@ pub(super) async fn serve_range_from_snapshot(
     headers: &HeaderMap,
     parts_count: Option<u32>,
 ) -> Response {
+    if let Err(resp) = require_sse_c_key_for_object(state, &snapshot.meta, headers) {
+        snapshot.discard().await;
+        return resp;
+    }
+
     if let Some(resp) = evaluate_get_preconditions(headers, &snapshot.meta) {
         snapshot.discard().await;
         return resp;
@@ -53,11 +58,6 @@ pub(super) async fn serve_range_from_snapshot(
     if mpu_is_sse_c(&snapshot.meta.internal_metadata) {
         let object_read::ObjectSnapshot { meta, link, .. } = snapshot;
         return serve_mpu_sse_c(state, link, meta, headers, query, Some(range_str), None).await;
-    }
-
-    if let Err(resp) = require_sse_c_key_for_object(state, &snapshot.meta, headers) {
-        snapshot.discard().await;
-        return resp;
     }
 
     let served =
@@ -142,9 +142,7 @@ pub(super) fn partial_content_headers(
             .unwrap(),
     );
     headers.insert("accept-ranges", "bytes".parse().unwrap());
-    if let Some(alg) = enc_header {
-        headers.insert("x-amz-server-side-encryption", alg.parse().unwrap());
-    }
+    apply_sse_algorithm_header(&mut headers, &meta.internal_metadata, enc_header);
     apply_stored_kms_key_header(&mut headers, &meta.internal_metadata);
     apply_stored_response_headers(&mut headers, &meta.internal_metadata);
     if start == 0 && end + 1 == plaintext_size && checksum_mode_enabled(request_headers) {

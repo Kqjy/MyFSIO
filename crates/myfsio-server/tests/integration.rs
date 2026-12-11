@@ -22628,3 +22628,106 @@ async fn copy_object_does_not_inherit_source_acl_or_lock_metadata() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn test_sse_c_key_checked_before_preconditions_and_sse_c_headers_returned() {
+    let (app, _tmp) = test_app_sse_c().await;
+    let app = app.into_service();
+
+    let key = [0x61u8; 32];
+    let (_, key_md5) = sse_c_triplet(&key);
+    let bucket = "ssec-precond";
+    let uri = format!("/{bucket}/secret.bin");
+
+    tower::ServiceExt::oneshot(
+        app.clone(),
+        signed_request(Method::PUT, &format!("/{bucket}"), Body::empty()),
+    )
+    .await
+    .unwrap();
+
+    let put = tower::ServiceExt::oneshot(
+        app.clone(),
+        sse_c_request(Method::PUT, &uri, Some(&key), Body::from(vec![7u8; 1000])),
+    )
+    .await
+    .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+    assert!(put.headers().get("x-amz-server-side-encryption").is_none());
+    assert_eq!(
+        put.headers()
+            .get("x-amz-server-side-encryption-customer-algorithm")
+            .unwrap(),
+        "AES256"
+    );
+    assert_eq!(
+        put.headers()
+            .get("x-amz-server-side-encryption-customer-key-MD5")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        key_md5
+    );
+    let etag = put
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    for (method, range) in [
+        (Method::GET, None),
+        (Method::HEAD, None),
+        (Method::GET, Some("bytes=0-9")),
+    ] {
+        for (name, value) in [("if-none-match", etag.as_str()), ("if-match", "\"nope\"")] {
+            let mut req = sse_c_request(method.clone(), &uri, None, Body::empty());
+            req.headers_mut().insert(name, value.parse().unwrap());
+            if let Some(r) = range {
+                req.headers_mut().insert("range", r.parse().unwrap());
+            }
+            let resp = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "{method} {name} {range:?}"
+            );
+            assert!(resp.headers().get("etag").is_none());
+            assert!(resp.headers().get("last-modified").is_none());
+        }
+    }
+
+    for (method, range) in [
+        (Method::GET, None),
+        (Method::HEAD, None),
+        (Method::GET, Some("bytes=0-9")),
+    ] {
+        let mut req = sse_c_request(method.clone(), &uri, Some(&key), Body::empty());
+        if let Some(r) = range {
+            req.headers_mut().insert("range", r.parse().unwrap());
+        }
+        let resp = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+        assert!(resp.status().is_success(), "{method} {range:?}");
+        assert!(resp.headers().get("x-amz-server-side-encryption").is_none());
+        assert_eq!(
+            resp.headers()
+                .get("x-amz-server-side-encryption-customer-key-MD5")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            key_md5
+        );
+    }
+
+    let mut copy = copy_source_sse_c_request(
+        Method::PUT,
+        &format!("/{bucket}/copied.bin"),
+        &format!("{bucket}/secret.bin"),
+        None,
+    );
+    copy.headers_mut()
+        .insert("x-amz-copy-source-if-match", "\"nope\"".parse().unwrap());
+    let resp = tower::ServiceExt::oneshot(app, copy).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}

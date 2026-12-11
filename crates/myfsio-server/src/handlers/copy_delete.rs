@@ -160,6 +160,9 @@ pub(super) async fn copy_object_handler(
             Err(e) => return storage_err_response(e),
         },
     };
+    if let Err(resp) = resolve_copy_source_sse_c_key(headers, &source_meta.internal_metadata) {
+        return resp;
+    }
     if let Some(resp) = evaluate_copy_preconditions(headers, &source_meta) {
         return resp;
     }

@@ -138,11 +138,37 @@ pub(super) fn apply_stored_kms_key_header(
     }
 }
 
+pub(super) fn is_sse_c_metadata(metadata: &HashMap<String, String>) -> bool {
+    mpu_is_sse_c(metadata)
+        || matches!(
+            myfsio_crypto::encryption::EncryptionMetadata::from_metadata(metadata),
+            Some(info) if info.algorithm == "AES256" && info.encrypted_data_key.is_none()
+        )
+}
+
+pub(super) fn apply_sse_algorithm_header(
+    headers: &mut HeaderMap,
+    metadata: &HashMap<String, String>,
+    algorithm: Option<&str>,
+) {
+    if is_sse_c_metadata(metadata) {
+        apply_sse_c_response_headers(headers, metadata);
+        return;
+    }
+    if let Some(value) = algorithm.and_then(|alg| alg.parse().ok()) {
+        headers.insert("x-amz-server-side-encryption", value);
+    }
+}
+
 pub(super) fn apply_stored_encryption_headers(
     headers: &mut HeaderMap,
     metadata: &HashMap<String, String>,
     request_headers: &HeaderMap,
 ) {
+    if is_sse_c_metadata(metadata) {
+        apply_sse_c_response_headers(headers, metadata);
+        return;
+    }
     if let Some(alg) = metadata
         .get("x-amz-server-side-encryption")
         .and_then(|v| v.parse().ok())
@@ -384,11 +410,7 @@ pub(super) fn resolve_copy_source_sse_c_key(
     stored_metadata: &HashMap<String, String>,
 ) -> Result<Option<Vec<u8>>, Response> {
     let provided = extract_copy_source_sse_c_key(headers)?;
-    let source_needs_customer_key = mpu_is_sse_c(stored_metadata)
-        || matches!(
-            myfsio_crypto::encryption::EncryptionMetadata::from_metadata(stored_metadata),
-            Some(info) if info.algorithm == "AES256" && info.encrypted_data_key.is_none()
-        );
+    let source_needs_customer_key = is_sse_c_metadata(stored_metadata);
     let stored_md5 = stored_metadata.get(SSE_C_KEY_MD5_META);
     if stored_md5.is_none() && !source_needs_customer_key {
         return Ok(provided);
