@@ -744,6 +744,7 @@ pub struct ReplicationManager {
     live_replicated_total: Arc<AtomicU64>,
     live_failed_total: Arc<AtomicU64>,
     ledger: Arc<ReplicationLedger>,
+    outstanding_ledger_work: Mutex<HashMap<(String, LedgerKey), usize>>,
     recovery_scan_ops: AtomicU64,
     #[cfg(test)]
     skip_next_ledger_ack: AtomicBool,
@@ -816,6 +817,7 @@ impl ReplicationManager {
             live_replicated_total: Arc::new(AtomicU64::new(0)),
             live_failed_total: Arc::new(AtomicU64::new(0)),
             ledger: Arc::new(ReplicationLedger::new(storage_root.to_path_buf())),
+            outstanding_ledger_work: Mutex::new(HashMap::new()),
             recovery_scan_ops: AtomicU64::new(0),
             #[cfg(test)]
             skip_next_ledger_ack: AtomicBool::new(false),
@@ -891,17 +893,41 @@ impl ReplicationManager {
             );
             ReplicateOutcome::Skipped
         };
+        self.release_outstanding(&work.bucket, &work.ledger_identity);
         if let Some(run) = work.run.as_ref() {
             *run.last_object.lock() = Some(work.key);
         }
         guard.complete(outcome);
     }
 
+    fn ledger_work_outstanding(&self, bucket: &str, identity: &LedgerKey) -> bool {
+        self.outstanding_ledger_work
+            .lock()
+            .contains_key(&(bucket.to_string(), identity.clone()))
+    }
+
+    fn release_outstanding(&self, bucket: &str, identity: &LedgerKey) {
+        let mut outstanding = self.outstanding_ledger_work.lock();
+        let token = (bucket.to_string(), identity.clone());
+        if let Some(count) = outstanding.get_mut(&token) {
+            *count -= 1;
+            if *count == 0 {
+                outstanding.remove(&token);
+            }
+        }
+    }
+
     fn enqueue_work(&self, work: ReplicationWork) -> bool {
         self.queue_depth.fetch_add(1, Ordering::Relaxed);
+        *self
+            .outstanding_ledger_work
+            .lock()
+            .entry((work.bucket.clone(), work.ledger_identity.clone()))
+            .or_insert(0) += 1;
         match self.work_sender.try_send(work) {
             Ok(()) => true,
             Err(TrySendError::Full(work)) | Err(TrySendError::Closed(work)) => {
+                self.release_outstanding(&work.bucket, &work.ledger_identity);
                 self.queue_depth.fetch_sub(1, Ordering::Relaxed);
                 self.queue_overflow_total.fetch_add(1, Ordering::Relaxed);
                 self.record_queue_overflow(work);
@@ -1102,6 +1128,9 @@ impl ReplicationManager {
             return;
         };
         for entry in entries {
+            if self.ledger_work_outstanding(&rule.bucket_name, &entry.identity) {
+                continue;
+            }
             self.enqueue_work(ReplicationWork {
                 bucket: rule.bucket_name.clone(),
                 key: entry.identity.key.clone(),
@@ -1273,21 +1302,12 @@ impl ReplicationManager {
         }
         let bucket = rule.bucket_name.clone();
         let active_rule_id = rule.enabled.then(|| replication_rule_id(&rule));
-        let replaced = {
+        {
             let mut guard = self.rules.lock();
-            guard.insert(rule.bucket_name.clone(), rule)
-        };
-        if let Err(error) = self.save_rules() {
-            let mut guard = self.rules.lock();
-            match replaced {
-                Some(previous) => {
-                    guard.insert(bucket.clone(), previous);
-                }
-                None => {
-                    guard.remove(&bucket);
-                }
-            }
-            return Err(error);
+            let mut updated = guard.clone();
+            updated.insert(rule.bucket_name.clone(), rule);
+            self.persist_rules(&updated)?;
+            *guard = updated;
         }
         match self.ledger.load(&bucket, active_rule_id.as_deref()) {
             Ok(_) => {}
@@ -1312,16 +1332,12 @@ impl ReplicationManager {
     }
 
     pub fn delete_rule(&self, bucket: &str) -> Result<(), String> {
-        let removed = {
+        {
             let mut guard = self.rules.lock();
-            guard.remove(bucket)
-        };
-        if let Err(error) = self.save_rules() {
-            if let Some(previous) = removed {
-                let mut guard = self.rules.lock();
-                guard.insert(bucket.to_string(), previous);
-            }
-            return Err(error);
+            let mut updated = guard.clone();
+            updated.remove(bucket);
+            self.persist_rules(&updated)?;
+            *guard = updated;
         }
         if myfsio_storage::validation::bucket_name_rejection(bucket).is_some() {
             return Ok(());
@@ -1357,8 +1373,12 @@ impl ReplicationManager {
     }
 
     pub fn save_rules(&self) -> Result<(), String> {
-        let snapshot: HashMap<String, ReplicationRule> = self.rules.lock().clone();
-        let mut text = serde_json::to_vec_pretty(&snapshot)
+        let guard = self.rules.lock();
+        self.persist_rules(&guard)
+    }
+
+    fn persist_rules(&self, rules: &HashMap<String, ReplicationRule>) -> Result<(), String> {
+        let mut text = serde_json::to_vec_pretty(rules)
             .map_err(|e| format!("could not serialize replication rules: {}", e))?;
         text.push(b'\n');
         myfsio_common::fs_util::atomic_write_file(&self.rules_path, &text).map_err(|e| {
@@ -1368,12 +1388,6 @@ impl ReplicationManager {
                 e
             )
         })
-    }
-
-    fn save_rules_logged(&self) {
-        if let Err(error) = self.save_rules() {
-            tracing::error!("{}", error);
-        }
     }
 
     fn status_lock_for(&self, lock_key: &str) -> StatusLockHandle {
@@ -1420,14 +1434,15 @@ impl ReplicationManager {
     }
 
     fn update_last_sync(&self, bucket: &str, key: &str) {
-        {
-            let mut guard = self.rules.lock();
-            if let Some(rule) = guard.get_mut(bucket) {
-                rule.stats.last_sync_at = Some(now_secs());
-                rule.stats.last_sync_key = Some(key.to_string());
-            }
+        let mut guard = self.rules.lock();
+        let Some(rule) = guard.get_mut(bucket) else {
+            return;
+        };
+        rule.stats.last_sync_at = Some(now_secs());
+        rule.stats.last_sync_key = Some(key.to_string());
+        if let Err(error) = self.persist_rules(&guard) {
+            tracing::error!("{}", error);
         }
-        self.save_rules_logged();
     }
 
     pub async fn trigger(
@@ -1917,6 +1932,7 @@ impl ReplicationManager {
                     bucket,
                     object_key
                 );
+                self.ack_ledger_entry(bucket, ledger_identity);
                 return ReplicateOutcome::Skipped;
             }
         }
@@ -2020,8 +2036,26 @@ impl ReplicationManager {
         } else {
             match self.storage.get_object_path(bucket, object_key).await {
                 Ok(path) => (ReplicationSource::File(path), TmpFileGuard(None)),
-                Err(_) => {
-                    tracing::error!("Source object not found: {}/{}", bucket, object_key);
+                Err(
+                    myfsio_storage::error::StorageError::ObjectNotFound { .. }
+                    | myfsio_storage::error::StorageError::DeleteMarker { .. }
+                    | myfsio_storage::error::StorageError::ObjectCorrupted { .. },
+                ) => {
+                    tracing::warn!(
+                        "Replication skipped for {}/{}: source object no longer exists",
+                        bucket,
+                        object_key
+                    );
+                    self.ack_ledger_entry(bucket, ledger_identity);
+                    return ReplicateOutcome::Skipped;
+                }
+                Err(error) => {
+                    tracing::error!(
+                        "Source object not readable: {}/{}: {}",
+                        bucket,
+                        object_key,
+                        error
+                    );
                     return ReplicateOutcome::Failed;
                 }
             }
@@ -2505,13 +2539,14 @@ impl ReplicationManager {
     }
 
     pub fn update_last_pull(&self, bucket: &str, at: f64) {
-        {
-            let mut guard = self.rules.lock();
-            if let Some(rule) = guard.get_mut(bucket) {
-                rule.last_pull_at = Some(at);
-            }
+        let mut guard = self.rules.lock();
+        let Some(rule) = guard.get_mut(bucket) else {
+            return;
+        };
+        rule.last_pull_at = Some(at);
+        if let Err(error) = self.persist_rules(&guard) {
+            tracing::error!("{}", error);
         }
-        self.save_rules_logged();
     }
 
     pub fn client_options(&self) -> &ClientOptions {
@@ -4239,6 +4274,94 @@ mod tests {
         let manager = build_test_manager_at(tmp.path());
         std::mem::forget(tmp);
         manager
+    }
+
+    #[tokio::test]
+    async fn healer_does_not_re_enqueue_outstanding_ledger_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = build_test_manager_at(tmp.path());
+        let rule = test_rule("bucket");
+        put_pending_object(&manager, "bucket", "key").await;
+        manager.set_rule(rule.clone()).unwrap();
+        let entry = manager
+            .prepare_ledger_entry("bucket", "key", &rule, ReplicationOpKind::Put, None)
+            .await
+            .unwrap();
+        let depth_before = manager.queue_depth.load(Ordering::Relaxed);
+        manager
+            .enqueue_ledger_entries(&rule, vec![entry.clone()])
+            .await;
+        manager
+            .enqueue_ledger_entries(&rule, vec![entry.clone()])
+            .await;
+        manager.process_pending_ledger().await;
+        assert_eq!(
+            manager.queue_depth.load(Ordering::Relaxed),
+            depth_before.max(1)
+        );
+        assert!(manager.ledger_work_outstanding("bucket", &entry.identity));
+        manager.release_outstanding("bucket", &entry.identity);
+        assert!(!manager.ledger_work_outstanding("bucket", &entry.identity));
+    }
+
+    #[tokio::test]
+    async fn missing_source_object_acks_its_ledger_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = build_test_manager_at(tmp.path());
+        let rule = test_rule("bucket");
+        put_pending_object(&manager, "bucket", "key").await;
+        manager.set_rule(rule.clone()).unwrap();
+        let entry = manager
+            .prepare_ledger_entry("bucket", "key", &rule, ReplicationOpKind::Put, None)
+            .await
+            .unwrap();
+        manager
+            .storage
+            .delete_object("bucket", "key")
+            .await
+            .unwrap();
+        let connection = manager.connections.get("connection").unwrap();
+        assert_eq!(
+            manager
+                .replicate_task(
+                    "bucket",
+                    "key",
+                    &rule,
+                    &connection,
+                    "write",
+                    &entry.identity
+                )
+                .await,
+            ReplicateOutcome::Skipped
+        );
+        let LoadResult::Loaded(entries) = manager
+            .ledger
+            .load("bucket", Some(&replication_rule_id(&rule)))
+            .unwrap()
+        else {
+            panic!("ledger missing");
+        };
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn concurrent_rule_updates_are_all_persisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = Arc::new(build_test_manager_at(tmp.path()));
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let manager = manager.clone();
+                std::thread::spawn(move || {
+                    manager
+                        .set_rule(test_rule(&format!("bucket-{i:02}")))
+                        .unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(load_rules(&manager.rules_path).len(), 16);
     }
 
     fn build_test_manager_at(root: &Path) -> ReplicationManager {

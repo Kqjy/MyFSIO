@@ -179,6 +179,8 @@ impl ReplicationLedger {
                     }
                     JournalRecord::Ack { identity } => {
                         state.entries.remove(&identity);
+                        state.acked_since_compaction =
+                            state.acked_since_compaction.saturating_add(1);
                     }
                 }
                 if state.entries.len() > self.max_entries {
@@ -588,6 +590,30 @@ mod tests {
             panic!("ledger missing");
         };
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn acks_replayed_after_restart_count_toward_compaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = ReplicationLedger::with_limits(tmp.path().to_path_buf(), 100, 3);
+        let entries: Vec<_> = ["generation-1", "generation-2", "generation-3"]
+            .into_iter()
+            .map(|generation| {
+                ledger
+                    .append("bucket", key(generation, ReplicationOpKind::Put))
+                    .unwrap()
+            })
+            .collect();
+        assert!(ledger.ack("bucket", &entries[0].identity).unwrap());
+        assert!(ledger.ack("bucket", &entries[1].identity).unwrap());
+        drop(ledger);
+
+        let ledger = ReplicationLedger::with_limits(tmp.path().to_path_buf(), 100, 3);
+        assert!(ledger.ack("bucket", &entries[2].identity).unwrap());
+        let journal_len = std::fs::metadata(ledger.journal_path("bucket"))
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        assert_eq!(journal_len, 0, "the journal must be compacted");
     }
 
     #[test]
