@@ -2412,9 +2412,21 @@ summary {
 	display: block;
 }
 
-@media (max-width: 1199.98px) {
+@media (min-width: 992px) and (max-width: 1199.98px) {
 	.ob-split {
-		grid-template-columns: minmax(0, 1fr) 320px;
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.ob-drawer:has(#preview-panel.is-hidden) {
+		display: none;
+	}
+
+	.ob-drawer:has(#preview-panel:not(.is-hidden)) {
+		position: fixed;
+		right: 20px;
+		z-index: 1019;
+		width: 360px;
+		box-shadow: var(--c-shadow-pop);
 	}
 }
 
