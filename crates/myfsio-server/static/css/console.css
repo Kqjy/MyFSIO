@@ -1988,7 +1988,15 @@ summary {
 .ob-list .objects-table-container {
 	max-height: calc(100vh - 330px);
 	min-height: 240px;
+	overflow: auto;
+	isolation: isolate;
 	background: var(--c-panel);
+}
+
+.ob-list .objects-table-container thead {
+	position: sticky;
+	top: 0;
+	z-index: 5;
 }
 
 .ob-table {
@@ -1998,8 +2006,8 @@ summary {
 .ob-list .objects-table-container thead th,
 [data-theme='dark'] .ob-list .objects-table-container thead th {
 	background: var(--c-panel);
-	border-bottom: 1px solid var(--c-line);
-	box-shadow: none;
+	border-bottom: 0;
+	box-shadow: inset 0 -1px 0 var(--c-line);
 }
 
 .ob-table tbody tr[data-object-row],

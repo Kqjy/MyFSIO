@@ -2310,7 +2310,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "myfsio-auth"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "aes",
  "base64",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "myfsio-common"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "base64",
  "chrono",
@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "myfsio-crypto"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "myfsio-server"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "aws-config",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "myfsio-storage"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "dashmap",
@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "myfsio-xml"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "base64",
  "chrono",
