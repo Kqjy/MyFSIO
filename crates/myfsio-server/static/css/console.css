@@ -2446,6 +2446,7 @@ summary {
 
 	.ob-drawer:has(#preview-panel:not(.is-hidden)) {
 		position: fixed;
+		top: auto;
 		left: 0;
 		right: 0;
 		bottom: 0;
