@@ -45,6 +45,7 @@ pub use multipart::PreparedMultipartUpload;
 
 const LOCK_MAP_PRUNE_THRESHOLD: usize = 4096;
 const SHALLOW_CACHE_MAX_ENTRIES: usize = 4096;
+const VERSION_SLOT_OWNER_CACHE_MAX_ENTRIES: usize = 32768;
 
 fn prune_unheld_locks<K>(locks: &DashMap<K, Arc<Mutex<()>>>, threshold: usize)
 where
@@ -397,6 +398,7 @@ pub struct FsStorageBackend {
     bucket_config_cache: DashMap<String, (BucketConfig, Instant)>,
     bucket_config_cache_ttl: std::time::Duration,
     meta_read_cache: Mutex<LruCache<(String, String), Option<HashMap<String, Value>>>>,
+    version_slot_owners: Mutex<LruCache<PathBuf, String>>,
     meta_index_locks: DashMap<String, Arc<Mutex<()>>>,
     directory_publish_stripes: Box<[RwLock<()>]>,
     bucket_config_locks: DashMap<String, Arc<Mutex<()>>>,
@@ -418,6 +420,8 @@ pub struct FsStorageBackend {
     listing_full_builds: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     stats_full_walks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    version_slot_manifest_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     listing_scan_hook: Mutex<Option<Box<dyn Fn(&FsStorageBackend, &str) + Send + Sync>>>,
 }
@@ -488,6 +492,9 @@ impl FsStorageBackend {
             meta_read_cache: Mutex::new(LruCache::new(
                 NonZeroUsize::new(config.object_cache_max_size.max(1)).unwrap(),
             )),
+            version_slot_owners: Mutex::new(LruCache::new(
+                NonZeroUsize::new(VERSION_SLOT_OWNER_CACHE_MAX_ENTRIES).unwrap(),
+            )),
             meta_index_locks: DashMap::new(),
             bucket_config_locks: DashMap::new(),
             legacy_bucket_policies_lock: Mutex::new(()),
@@ -509,6 +516,8 @@ impl FsStorageBackend {
             listing_full_builds: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             stats_full_walks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            version_slot_manifest_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             listing_scan_hook: Mutex::new(None),
         };

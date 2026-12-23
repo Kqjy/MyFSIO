@@ -97,24 +97,54 @@ impl FsStorageBackend {
                 }
             }
         }
-        let entries = std::fs::read_dir(&version_dir).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
+        self.foreign_version_record_owner(version_dir, key)
+    }
+
+    fn foreign_version_record_owner(&self, version_dir: PathBuf, key: &str) -> Option<String> {
+        let already_verified = self
+            .version_slot_owners
+            .lock()
+            .get(&version_dir)
+            .is_some_and(|owner| owner == key);
+        if already_verified {
+            return None;
+        }
+
+        let mut has_own_record = false;
+        let mut every_record_checked = true;
+        if let Ok(entries) = std::fs::read_dir(&version_dir) {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    every_record_checked = false;
+                    continue;
+                };
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                #[cfg(test)]
+                self.version_slot_manifest_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Ok(content) = std::fs::read_to_string(&path) else {
+                    every_record_checked = false;
+                    continue;
+                };
+                let Ok(record) = serde_json::from_str::<Value>(&content) else {
+                    continue;
+                };
+                match record.get("key").and_then(Value::as_str) {
+                    Some(owner) if owner != key => return Some(owner.to_string()),
+                    Some(_) => has_own_record = true,
+                    None => {}
+                }
             }
-            let Ok(content) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(record) = serde_json::from_str::<Value>(&content) else {
-                continue;
-            };
-            if !Self::version_record_matches_key(&record, key) {
-                return record
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-            }
+        }
+
+        let mut owners = self.version_slot_owners.lock();
+        if has_own_record && every_record_checked {
+            owners.put(version_dir, key.to_string());
+        } else {
+            owners.pop(&version_dir);
         }
         None
     }

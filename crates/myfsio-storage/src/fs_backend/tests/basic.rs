@@ -1227,6 +1227,93 @@ async fn versioned_directory_marker_key_cannot_share_history_with_plain_key() {
     assert!(versions.iter().all(|v| v.key == "foo"));
 }
 
+async fn put_body(backend: &FsStorageBackend, key: &str, body: &[u8]) -> StorageResult<ObjectMeta> {
+    let data: AsyncReadStream = Box::pin(std::io::Cursor::new(body.to_vec()));
+    backend.put_object("vers-bucket", key, data, None).await
+}
+
+#[tokio::test]
+async fn versioned_writes_do_not_reread_manifests_as_history_grows() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("vers-bucket").await.unwrap();
+    backend.set_versioning("vers-bucket", true).await.unwrap();
+
+    for _ in 0..30 {
+        put_body(&backend, "foo", b"x").await.unwrap();
+    }
+    for _ in 0..10 {
+        backend.delete_object("vers-bucket", "foo").await.unwrap();
+        put_body(&backend, "foo", b"x").await.unwrap();
+    }
+
+    let reads = backend
+        .version_slot_manifest_reads
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(reads, 1);
+}
+
+#[tokio::test]
+async fn verified_version_slot_is_rechecked_after_the_other_key_takes_it() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("vers-bucket").await.unwrap();
+    backend.set_versioning("vers-bucket", true).await.unwrap();
+
+    for _ in 0..4 {
+        put_body(&backend, "foo", b"x").await.unwrap();
+    }
+    assert!(put_body(&backend, "foo/", b"").await.is_err());
+
+    backend.delete_object("vers-bucket", "foo").await.unwrap();
+    for version in backend
+        .list_object_versions("vers-bucket", "foo")
+        .await
+        .unwrap()
+    {
+        backend
+            .delete_object_version("vers-bucket", "foo", &version.version_id)
+            .await
+            .unwrap();
+    }
+
+    put_body(&backend, "foo/", b"").await.unwrap();
+    backend.delete_object("vers-bucket", "foo/").await.unwrap();
+    std::fs::remove_file(backend.delete_marker_path("vers-bucket", "foo/")).unwrap();
+
+    assert!(matches!(
+        put_body(&backend, "foo", b"x").await.unwrap_err(),
+        StorageError::InvalidObjectKey(_)
+    ));
+    assert!(backend.delete_object("vers-bucket", "foo").await.is_err());
+}
+
+#[tokio::test]
+async fn legacy_shared_version_dir_blocks_writes_to_both_keys() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("vers-bucket").await.unwrap();
+    backend.set_versioning("vers-bucket", true).await.unwrap();
+
+    let version_dir = backend.version_dir("vers-bucket", "foo");
+    std::fs::create_dir_all(&version_dir).unwrap();
+    for (id, key) in [("a", "foo"), ("b", "foo/"), ("c", "foo")] {
+        std::fs::write(
+            version_dir.join(format!("{}.json", id)),
+            serde_json::json!({"version_id": id, "key": key, "size": 0, "metadata": {}})
+                .to_string(),
+        )
+        .unwrap();
+    }
+
+    for _ in 0..2 {
+        for key in ["foo", "foo/"] {
+            assert!(matches!(
+                put_body(&backend, key, b"").await.unwrap_err(),
+                StorageError::InvalidObjectKey(_)
+            ));
+            assert!(backend.delete_object("vers-bucket", key).await.is_err());
+        }
+    }
+}
+
 #[tokio::test]
 async fn legacy_shared_version_dir_is_filtered_by_exact_key() {
     let (_dir, backend) = create_test_backend();
