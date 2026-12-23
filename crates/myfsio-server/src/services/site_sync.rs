@@ -352,7 +352,8 @@ impl SiteSyncWorker {
             .map_err(|e| format!("save sync cursor failed: {}", e))?;
 
         self.replication
-            .update_last_pull(&rule.bucket_name, now_secs());
+            .update_last_pull(&rule.bucket_name, now_secs())
+            .await;
 
         stats.last_sync_at = Some(now_secs());
         tracing::info!(

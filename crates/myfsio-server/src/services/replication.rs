@@ -20,6 +20,7 @@ use myfsio_storage::traits::{SnapshotSource, StorageEngine};
 use crate::services::replication_ledger::{
     LedgerEntry, LedgerKey, LoadResult, ReplicationLedger, ReplicationOpKind,
 };
+use crate::services::replication_rule_store::ReplicationRuleStore;
 use crate::services::s3_client::{
     build_client, build_health_client, check_endpoint_health, check_target_bucket_reachable,
     ClientOptions,
@@ -745,8 +746,7 @@ pub struct ReplicationManager {
     storage: Arc<FsStorageBackend>,
     connections: Arc<ConnectionStore>,
     site_registry: Option<Arc<SiteRegistry>>,
-    rules_path: PathBuf,
-    rules: Mutex<HashMap<String, ReplicationRule>>,
+    rules: Arc<ReplicationRuleStore>,
     client_options: ClientOptions,
     streaming_threshold_bytes: u64,
     part_stall_timeout: Duration,
@@ -801,7 +801,7 @@ impl ReplicationManager {
             .join(".myfsio.sys")
             .join("config")
             .join("replication_rules.json");
-        let rules = load_rules(&rules_path);
+        let rules = Arc::new(ReplicationRuleStore::open(rules_path));
         let failures = Arc::new(ReplicationFailureStore::new(
             storage_root.to_path_buf(),
             max_failures_per_bucket,
@@ -818,8 +818,7 @@ impl ReplicationManager {
             storage,
             connections,
             site_registry,
-            rules_path,
-            rules: Mutex::new(rules),
+            rules,
             client_options,
             streaming_threshold_bytes,
             part_stall_timeout,
@@ -1266,16 +1265,17 @@ impl ReplicationManager {
     }
 
     pub fn reload_rules(&self) {
-        *self.rules.lock() = load_rules(&self.rules_path);
+        self.rules.reload();
         self.prune_ledgers_for_current_rules();
     }
 
     pub fn list_rules(&self) -> Vec<ReplicationRule> {
-        self.rules.lock().values().cloned().collect()
+        self.rules.snapshot().into_values().collect()
     }
 
     fn replication_tmp_dir(&self) -> PathBuf {
-        self.rules_path
+        self.rules
+            .path()
             .parent()
             .and_then(Path::parent)
             .map(Path::to_path_buf)
@@ -1335,7 +1335,7 @@ impl ReplicationManager {
     }
 
     pub fn get_rule(&self, bucket: &str) -> Option<ReplicationRule> {
-        self.rules.lock().get(bucket).cloned()
+        self.rules.get(bucket)
     }
 
     pub fn set_rule(&self, rule: ReplicationRule) -> Result<(), String> {
@@ -1350,13 +1350,7 @@ impl ReplicationManager {
         }
         let bucket = rule.bucket_name.clone();
         let active_rule_id = rule.enabled.then(|| replication_rule_id(&rule));
-        {
-            let mut guard = self.rules.lock();
-            let mut updated = guard.clone();
-            updated.insert(rule.bucket_name.clone(), rule);
-            self.persist_rules(&updated)?;
-            *guard = updated;
-        }
+        self.rules.insert(rule)?;
         match self.ledger.load(&bucket, active_rule_id.as_deref()) {
             Ok(_) => {}
             Err(error) => {
@@ -1380,13 +1374,7 @@ impl ReplicationManager {
     }
 
     pub fn delete_rule(&self, bucket: &str) -> Result<(), String> {
-        {
-            let mut guard = self.rules.lock();
-            let mut updated = guard.clone();
-            updated.remove(bucket);
-            self.persist_rules(&updated)?;
-            *guard = updated;
-        }
+        self.rules.remove(bucket)?;
         if myfsio_storage::validation::bucket_name_rejection(bucket).is_some() {
             return Ok(());
         }
@@ -1401,7 +1389,7 @@ impl ReplicationManager {
     }
 
     fn prune_ledgers_for_current_rules(&self) {
-        let rules = self.rules.lock().clone();
+        let rules = self.rules.snapshot();
         for bucket in self.ledger.buckets_with_state() {
             let active_rule_id = rules
                 .get(&bucket)
@@ -1421,21 +1409,7 @@ impl ReplicationManager {
     }
 
     pub fn save_rules(&self) -> Result<(), String> {
-        let guard = self.rules.lock();
-        self.persist_rules(&guard)
-    }
-
-    fn persist_rules(&self, rules: &HashMap<String, ReplicationRule>) -> Result<(), String> {
-        let mut text = serde_json::to_vec_pretty(rules)
-            .map_err(|e| format!("could not serialize replication rules: {}", e))?;
-        text.push(b'\n');
-        myfsio_common::fs_util::atomic_write_file(&self.rules_path, &text).map_err(|e| {
-            format!(
-                "could not persist replication rules to {}: {}",
-                self.rules_path.display(),
-                e
-            )
-        })
+        self.rules.save()
     }
 
     fn status_lock_for(&self, lock_key: &str) -> StatusLockHandle {
@@ -1481,14 +1455,15 @@ impl ReplicationManager {
         true
     }
 
-    fn update_last_sync(&self, bucket: &str, key: &str) {
-        let mut guard = self.rules.lock();
-        let Some(rule) = guard.get_mut(bucket) else {
-            return;
-        };
-        rule.stats.last_sync_at = Some(now_secs());
-        rule.stats.last_sync_key = Some(key.to_string());
-        if let Err(error) = self.persist_rules(&guard) {
+    async fn update_last_sync(&self, bucket: &str, key: &str) {
+        let recorded = self
+            .rules
+            .record_progress(bucket, |rule| {
+                rule.stats.last_sync_at = Some(now_secs());
+                rule.stats.last_sync_key = Some(key.to_string());
+            })
+            .await;
+        if let Err(error) = recorded {
             tracing::error!("{}", error);
         }
     }
@@ -1937,7 +1912,7 @@ impl ReplicationManager {
                         conn.name,
                         rule.target_bucket
                     );
-                    self.update_last_sync(bucket, object_key);
+                    self.update_last_sync(bucket, object_key).await;
                     self.failures.remove(bucket, object_key);
                     self.ack_ledger_entry(bucket, ledger_identity);
                     return ReplicateOutcome::Succeeded;
@@ -2037,7 +2012,8 @@ impl ReplicationManager {
             }
         } else if segmented {
             let snapshot_path = self
-                .rules_path
+                .rules
+                .path()
                 .parent()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf)
@@ -2171,7 +2147,7 @@ impl ReplicationManager {
                             conn.name,
                             rule.target_bucket
                         );
-                        self.update_last_sync(bucket, object_key);
+                        self.update_last_sync(bucket, object_key).await;
                         self.failures.remove(bucket, object_key);
                         if self
                             .set_replication_status(
@@ -2277,7 +2253,7 @@ impl ReplicationManager {
                     conn.name,
                     rule.target_bucket
                 );
-                self.update_last_sync(bucket, object_key);
+                self.update_last_sync(bucket, object_key).await;
                 self.failures.remove(bucket, object_key);
                 if self
                     .set_replication_status(bucket, object_key, REPLICATION_STATUS_COMPLETED)
@@ -2586,16 +2562,15 @@ impl ReplicationManager {
     }
 
     pub fn rules_snapshot(&self) -> HashMap<String, ReplicationRule> {
-        self.rules.lock().clone()
+        self.rules.snapshot()
     }
 
-    pub fn update_last_pull(&self, bucket: &str, at: f64) {
-        let mut guard = self.rules.lock();
-        let Some(rule) = guard.get_mut(bucket) else {
-            return;
-        };
-        rule.last_pull_at = Some(at);
-        if let Err(error) = self.persist_rules(&guard) {
+    pub async fn update_last_pull(&self, bucket: &str, at: f64) {
+        let recorded = self
+            .rules
+            .record_progress(bucket, |rule| rule.last_pull_at = Some(at))
+            .await;
+        if let Err(error) = recorded {
             tracing::error!("{}", error);
         }
     }
@@ -2620,10 +2595,10 @@ impl ReplicationManager {
         self.healer_running.store(true, Ordering::Release);
         let buckets: Vec<String> = self
             .rules
-            .lock()
-            .iter()
+            .snapshot()
+            .into_iter()
             .filter(|(_, r)| r.enabled)
-            .map(|(b, _)| b.clone())
+            .map(|(b, _)| b)
             .collect();
         let now = now_secs();
         let mut healed = 0usize;
@@ -3738,7 +3713,7 @@ fn apply_meta_to_create_mpu(
     req
 }
 
-fn load_rules(path: &Path) -> HashMap<String, ReplicationRule> {
+pub(crate) fn load_rules(path: &Path) -> HashMap<String, ReplicationRule> {
     if !path.exists() {
         return HashMap::new();
     }
@@ -4581,7 +4556,7 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
-        assert_eq!(load_rules(&manager.rules_path).len(), 16);
+        assert_eq!(load_rules(manager.rules.path()).len(), 16);
     }
 
     fn build_test_manager_at(root: &Path) -> ReplicationManager {

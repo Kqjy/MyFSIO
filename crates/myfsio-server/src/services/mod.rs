@@ -18,6 +18,7 @@ pub mod peer_fetch;
 pub mod peer_nonce;
 pub mod replication;
 mod replication_ledger;
+mod replication_rule_store;
 pub mod s3_client;
 pub mod safe_http_client;
 pub mod safe_resolver;
