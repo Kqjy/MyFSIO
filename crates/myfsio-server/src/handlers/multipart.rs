@@ -485,24 +485,18 @@ pub(super) async fn ensure_upload_belongs_to_key(
     key: &str,
     upload_id: &str,
 ) -> Result<(), Response> {
-    let manifest_key = match state.storage.list_multipart_uploads(bucket).await {
-        Ok(uploads) => uploads
-            .into_iter()
-            .find(|u| u.upload_id == upload_id)
-            .map(|u| u.key),
-        Err(e) => return Err(storage_err_response(e)),
-    };
-    match manifest_key {
-        None => Err(s3_error_response(S3Error::new(
-            S3ErrorCode::NoSuchUpload,
-            format!("Upload '{}' not found", upload_id),
-        ))),
-        Some(k) if k != key => Err(s3_error_response(S3Error::new(
+    let manifest_key = state
+        .storage
+        .get_multipart_object_key(bucket, upload_id)
+        .await
+        .map_err(storage_err_response)?;
+    if manifest_key != key {
+        return Err(s3_error_response(S3Error::new(
             S3ErrorCode::NoSuchUpload,
             "The upload id does not belong to the requested object key",
-        ))),
-        Some(_) => Ok(()),
+        )));
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

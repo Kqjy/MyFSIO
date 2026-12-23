@@ -1844,3 +1844,48 @@ async fn failed_delete_before_metadata_removal_keeps_segment_dir() {
     backend.delete_object("seg-del", "v.bin").await.unwrap();
     assert!(!seg_dir.exists());
 }
+
+#[tokio::test]
+async fn multipart_object_key_reads_only_the_manifest_of_the_upload() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("mpu-owner").await.unwrap();
+    let upload_id = backend
+        .initiate_multipart("mpu-owner", "docs/mine.bin", None)
+        .await
+        .unwrap();
+    let other_id = backend
+        .initiate_multipart("mpu-owner", "docs/other.bin", None)
+        .await
+        .unwrap();
+    let upload_dir = backend
+        .multipart_upload_dir("mpu-owner", &upload_id)
+        .unwrap();
+    let other_dir = backend
+        .multipart_upload_dir("mpu-owner", &other_id)
+        .unwrap();
+    std::fs::write(
+        FsStorageBackend::part_record_path(&upload_dir, 1),
+        "not json",
+    )
+    .unwrap();
+    std::fs::write(other_dir.join(MANIFEST_FILE), "not json").unwrap();
+
+    assert_eq!(
+        backend
+            .get_multipart_object_key("mpu-owner", &upload_id)
+            .await
+            .unwrap(),
+        "docs/mine.bin"
+    );
+
+    backend
+        .abort_multipart("mpu-owner", &upload_id)
+        .await
+        .unwrap();
+    for missing in [upload_id.as_str(), "../mpu-owner"] {
+        assert!(matches!(
+            backend.get_multipart_object_key("mpu-owner", missing).await,
+            Err(StorageError::UploadNotFound(_))
+        ));
+    }
+}

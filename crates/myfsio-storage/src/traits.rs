@@ -439,6 +439,12 @@ pub trait StorageEngine: Send + Sync {
     async fn list_multipart_uploads(&self, bucket: &str)
         -> StorageResult<Vec<MultipartUploadInfo>>;
 
+    async fn get_multipart_object_key(
+        &self,
+        bucket: &str,
+        upload_id: &str,
+    ) -> StorageResult<String>;
+
     async fn get_multipart_metadata(
         &self,
         bucket: &str,

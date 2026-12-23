@@ -40,8 +40,8 @@ mod versioning;
 use casing::DiskCasingVerdict;
 use listing_compactor::wait_for_listing_compaction_install;
 use listing_compactor::ListingCompactor;
-use multipart::MultipartManifest;
 pub use multipart::PreparedMultipartUpload;
+use multipart::{MultipartManifest, MultipartManifestOwner};
 
 const LOCK_MAP_PRUNE_THRESHOLD: usize = 4096;
 const SHALLOW_CACHE_MAX_ENTRIES: usize = 4096;

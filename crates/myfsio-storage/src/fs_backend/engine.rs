@@ -1619,6 +1619,28 @@ impl crate::traits::StorageEngine for FsStorageBackend {
         })
     }
 
+    async fn get_multipart_object_key(
+        &self,
+        bucket: &str,
+        upload_id: &str,
+    ) -> StorageResult<String> {
+        run_blocking(|| {
+            let manifest_path = self
+                .multipart_upload_dir(bucket, upload_id)?
+                .join(MANIFEST_FILE);
+            let content = std::fs::read_to_string(&manifest_path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    StorageError::UploadNotFound(upload_id.to_string())
+                } else {
+                    StorageError::Io(e)
+                }
+            })?;
+            let owner: MultipartManifestOwner =
+                serde_json::from_str(&content).map_err(StorageError::Json)?;
+            Ok(owner.object_key)
+        })
+    }
+
     async fn get_multipart_metadata(
         &self,
         bucket: &str,

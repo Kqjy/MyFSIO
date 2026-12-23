@@ -15,6 +15,11 @@ pub(super) struct MultipartManifest {
     pub(super) parts: BTreeMap<u32, ManifestPart>,
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct MultipartManifestOwner {
+    pub(super) object_key: String,
+}
+
 #[derive(Debug)]
 pub struct PreparedMultipartUpload {
     pub object_key: String,
