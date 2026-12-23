@@ -1286,6 +1286,120 @@ async fn verified_version_slot_is_rechecked_after_the_other_key_takes_it() {
     assert!(backend.delete_object("vers-bucket", "foo").await.is_err());
 }
 
+async fn read_body(backend: &FsStorageBackend, key: &str) -> Vec<u8> {
+    let (_, mut stream) = backend.get_object("vers-bucket", key).await.unwrap();
+    let mut body = Vec::new();
+    stream.read_to_end(&mut body).await.unwrap();
+    body
+}
+
+async fn create_pair_before_versioning(backend: &FsStorageBackend) {
+    backend.create_bucket("vers-bucket").await.unwrap();
+    put_body(backend, "foo", b"plain").await.unwrap();
+    put_body(backend, "foo/", b"marker").await.unwrap();
+    backend.set_versioning("vers-bucket", true).await.unwrap();
+}
+
+#[tokio::test]
+async fn pair_from_before_versioning_is_resolved_by_deleting_either_key() {
+    for (deleted, deleted_body, kept, kept_body) in [
+        ("foo", &b"plain"[..], "foo/", &b"marker"[..]),
+        ("foo/", &b"marker"[..], "foo", &b"plain"[..]),
+    ] {
+        let (_dir, backend) = create_test_backend();
+        create_pair_before_versioning(&backend).await;
+
+        assert!(put_body(&backend, deleted, b"new").await.is_err());
+        let outcome = backend.delete_object("vers-bucket", deleted).await.unwrap();
+        assert!(outcome.is_delete_marker);
+        backend.delete_object("vers-bucket", deleted).await.unwrap();
+
+        assert!(backend.get_object("vers-bucket", deleted).await.is_err());
+        assert_eq!(read_body(&backend, kept).await, kept_body);
+        assert!(backend
+            .list_object_versions("vers-bucket", kept)
+            .await
+            .unwrap()
+            .is_empty());
+        let (_, mut archived) = backend
+            .get_object_version("vers-bucket", deleted, "null")
+            .await
+            .unwrap();
+        let mut archived_body = Vec::new();
+        archived.read_to_end(&mut archived_body).await.unwrap();
+        assert_eq!(archived_body, deleted_body);
+
+        assert!(put_body(&backend, kept, b"new").await.is_err());
+        assert!(backend.delete_object("vers-bucket", kept).await.is_err());
+        assert_eq!(read_body(&backend, kept).await, kept_body);
+
+        for version in backend
+            .list_object_versions("vers-bucket", deleted)
+            .await
+            .unwrap()
+        {
+            backend
+                .delete_object_version("vers-bucket", deleted, &version.version_id)
+                .await
+                .unwrap();
+        }
+        if backend.get_object("vers-bucket", deleted).await.is_ok() {
+            backend
+                .delete_object_version("vers-bucket", deleted, "null")
+                .await
+                .unwrap();
+        }
+        assert_eq!(read_body(&backend, kept).await, kept_body);
+        put_body(&backend, kept, b"new").await.unwrap();
+        assert_eq!(read_body(&backend, kept).await, b"new");
+        let (_, mut previous) = backend
+            .get_object_version("vers-bucket", kept, "null")
+            .await
+            .unwrap();
+        let mut previous_body = Vec::new();
+        previous.read_to_end(&mut previous_body).await.unwrap();
+        assert_eq!(previous_body, kept_body);
+    }
+}
+
+#[tokio::test]
+async fn removing_the_delete_marker_restores_a_pair_from_before_versioning() {
+    let (_dir, backend) = create_test_backend();
+    create_pair_before_versioning(&backend).await;
+
+    for (key, body) in [("foo", &b"plain"[..]), ("foo/", &b"marker"[..])] {
+        let marker = backend.delete_object("vers-bucket", key).await.unwrap();
+        backend
+            .delete_object_version("vers-bucket", key, &marker.version_id.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(read_body(&backend, key).await, body);
+    }
+    assert_eq!(read_body(&backend, "foo").await, b"plain");
+}
+
+#[tokio::test]
+async fn suspended_versioning_allows_deleting_one_key_of_an_existing_pair() {
+    let (_dir, backend) = create_test_backend();
+    create_pair_before_versioning(&backend).await;
+    backend.set_versioning("vers-bucket", false).await.unwrap();
+
+    backend.delete_object("vers-bucket", "foo").await.unwrap();
+    assert!(backend.get_object("vers-bucket", "foo").await.is_err());
+    assert_eq!(read_body(&backend, "foo/").await, b"marker");
+}
+
+#[tokio::test]
+async fn deleting_a_missing_key_does_not_take_the_slot_of_its_live_counterpart() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("vers-bucket").await.unwrap();
+    backend.set_versioning("vers-bucket", true).await.unwrap();
+    put_body(&backend, "foo", b"one").await.unwrap();
+
+    assert!(backend.delete_object("vers-bucket", "foo/").await.is_err());
+    put_body(&backend, "foo", b"two").await.unwrap();
+}
+
 #[tokio::test]
 async fn legacy_shared_version_dir_blocks_writes_to_both_keys() {
     let (_dir, backend) = create_test_backend();

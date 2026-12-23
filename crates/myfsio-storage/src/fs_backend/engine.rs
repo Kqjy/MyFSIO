@@ -626,7 +626,7 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             }
 
             if versioning_status.is_active() {
-                self.ensure_versioned_key_available(bucket, key)?;
+                self.ensure_versioned_key_deletable(bucket, key)?;
                 let mut version_mutations = Vec::new();
                 if path.exists() {
                     let existing_meta = self.read_metadata_sync(bucket, key);

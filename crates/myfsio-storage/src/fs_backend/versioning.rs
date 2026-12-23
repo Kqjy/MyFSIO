@@ -60,7 +60,12 @@ impl FsStorageBackend {
             })
     }
 
-    fn version_slot_collision(&self, bucket_name: &str, key: &str) -> Option<String> {
+    fn live_slot_counterpart(&self, bucket_name: &str, key: &str) -> Option<String> {
+        Self::slot_key_counterpart(key)
+            .filter(|counterpart| self.object_live_path(bucket_name, counterpart).is_file())
+    }
+
+    fn version_history_collision(&self, bucket_name: &str, key: &str) -> Option<String> {
         let versions_root = self.bucket_versions_root(bucket_name);
         let version_dir = self.version_dir(bucket_name, key);
         let markers_root = self.delete_markers_root(bucket_name);
@@ -82,11 +87,6 @@ impl FsStorageBackend {
                 "a version directory at {}",
                 null_manifest.display()
             ));
-        }
-        if let Some(counterpart) = Self::slot_key_counterpart(key) {
-            if self.object_live_path(bucket_name, &counterpart).is_file() {
-                return Some(counterpart);
-            }
         }
         if let Ok(content) = std::fs::read_to_string(&marker_path) {
             if let Ok(record) = serde_json::from_str::<Value>(&content) {
@@ -149,15 +149,19 @@ impl FsStorageBackend {
         None
     }
 
-    pub(super) fn ensure_no_version_slot_collision(
+    fn version_collision_message(key: &str, other: &str) -> String {
+        format!("version history of key {:?} collides with {:?}", key, other)
+    }
+
+    fn ensure_no_version_history_collision(
         &self,
         bucket_name: &str,
         key: &str,
     ) -> std::io::Result<()> {
-        match self.version_slot_collision(bucket_name, key) {
+        match self.version_history_collision(bucket_name, key) {
             Some(other) => Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                format!("version history of key {:?} collides with {:?}", key, other),
+                Self::version_collision_message(key, &other),
             )),
             None => Ok(()),
         }
@@ -168,7 +172,26 @@ impl FsStorageBackend {
         bucket_name: &str,
         key: &str,
     ) -> StorageResult<()> {
-        self.ensure_no_version_slot_collision(bucket_name, key)
+        if let Some(counterpart) = self.live_slot_counterpart(bucket_name, key) {
+            return Err(StorageError::InvalidObjectKey(
+                Self::version_collision_message(key, &counterpart),
+            ));
+        }
+        self.ensure_no_version_history_collision(bucket_name, key)
+            .map_err(|error| StorageError::InvalidObjectKey(error.to_string()))
+    }
+
+    pub(super) fn ensure_versioned_key_deletable(
+        &self,
+        bucket_name: &str,
+        key: &str,
+    ) -> StorageResult<()> {
+        let key_already_exists = self.object_live_path(bucket_name, key).is_file()
+            || self.read_delete_marker_sync(bucket_name, key).is_some();
+        if !key_already_exists {
+            return self.ensure_versioned_key_available(bucket_name, key);
+        }
+        self.ensure_no_version_history_collision(bucket_name, key)
             .map_err(|error| StorageError::InvalidObjectKey(error.to_string()))
     }
 
@@ -234,7 +257,7 @@ impl FsStorageBackend {
         #[cfg(any(test, feature = "failpoints"))]
         crate::failpoints::hit(&self.root, "version:archive-write")?;
 
-        self.ensure_no_version_slot_collision(bucket_name, key)?;
+        self.ensure_no_version_history_collision(bucket_name, key)?;
         let version_dir = self.version_dir(bucket_name, key);
         std::fs::create_dir_all(&version_dir)?;
 
@@ -479,7 +502,7 @@ impl FsStorageBackend {
     ) -> std::io::Result<String> {
         #[cfg(any(test, feature = "failpoints"))]
         crate::failpoints::hit(&self.root, "delete:marker-write")?;
-        self.ensure_no_version_slot_collision(bucket_name, key)?;
+        self.ensure_no_version_history_collision(bucket_name, key)?;
         let version_dir = self.version_dir(bucket_name, key);
         std::fs::create_dir_all(&version_dir)?;
         let now = Utc::now();
