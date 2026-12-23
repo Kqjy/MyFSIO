@@ -3185,39 +3185,30 @@
         }
       }, listenerOptions);
 
-      window.retryFailure = async (btn, objectKey) => {
+      const submitFailureAction = async (btn, endpointTemplate, objectKey, method, fallbackMessage) => {
         const originalHtml = btn.innerHTML;
         btn.disabled = true;
         btn.innerHTML = '<span class="ui-spinner" role="status"></span>';
-        const endpoint = failuresCard.dataset.retryEndpoint.replace('__KEY__', encodeURIComponent(objectKey));
         try {
-          const resp = await fetch(endpoint, { method: 'POST' });
-          if (resp.ok) {
-            loadReplicationFailures();
+          const resp = await fetch(endpointTemplate.replace('__KEY__', encodeURIComponent(objectKey)), { method });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || fallbackMessage);
           }
         } catch (err) {
-          console.error('Failed to retry:', err);
-          btn.disabled = false;
-          btn.innerHTML = originalHtml;
+          console.error(`${fallbackMessage}:`, err);
+          if (window.showToast) window.showToast(err.message || fallbackMessage, 'Error', 'danger');
         }
+        await loadReplicationFailures();
+        btn.disabled = false;
+        btn.innerHTML = originalHtml;
       };
 
-      window.dismissFailure = async (btn, objectKey) => {
-        const originalHtml = btn.innerHTML;
-        btn.disabled = true;
-        btn.innerHTML = '<span class="ui-spinner" role="status"></span>';
-        const endpoint = failuresCard.dataset.dismissEndpoint.replace('__KEY__', encodeURIComponent(objectKey));
-        try {
-          const resp = await fetch(endpoint, { method: 'DELETE' });
-          if (resp.ok) {
-            loadReplicationFailures();
-          }
-        } catch (err) {
-          console.error('Failed to dismiss:', err);
-          btn.disabled = false;
-          btn.innerHTML = originalHtml;
-        }
-      };
+      window.retryFailure = (btn, objectKey) =>
+        submitFailureAction(btn, failuresCard.dataset.retryEndpoint, objectKey, 'POST', 'Failed to retry replication');
+
+      window.dismissFailure = (btn, objectKey) =>
+        submitFailureAction(btn, failuresCard.dataset.dismissEndpoint, objectKey, 'DELETE', 'Failed to dismiss failure');
 
       retryAllBtn?.addEventListener('click', async () => {
         const btn = retryAllBtn;
