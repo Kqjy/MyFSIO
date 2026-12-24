@@ -1652,8 +1652,7 @@ impl crate::traits::StorageEngine for FsStorageBackend {
             if !manifest_path.exists() {
                 return Err(StorageError::UploadNotFound(upload_id.to_string()));
             }
-            let manifest = MultipartManifest::read_sync(&manifest_path)?;
-            Ok(manifest.metadata)
+            MultipartManifest::read_metadata_sync(&manifest_path)
         })
     }
 

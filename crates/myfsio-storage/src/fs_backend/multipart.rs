@@ -34,9 +34,9 @@ pub struct PreparedMultipartUpload {
 }
 
 impl MultipartManifest {
-    pub(super) fn read_sync(manifest_path: &Path) -> StorageResult<Self> {
+    fn read_without_part_records_sync(manifest_path: &Path) -> StorageResult<Self> {
         let content = std::fs::read_to_string(manifest_path).map_err(StorageError::Io)?;
-        let mut manifest: Self = serde_json::from_str(&content).map_err(|e| {
+        serde_json::from_str(&content).map_err(|e| {
             StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
@@ -45,7 +45,17 @@ impl MultipartManifest {
                     e
                 ),
             ))
-        })?;
+        })
+    }
+
+    pub(super) fn read_metadata_sync(
+        manifest_path: &Path,
+    ) -> StorageResult<HashMap<String, String>> {
+        Ok(Self::read_without_part_records_sync(manifest_path)?.metadata)
+    }
+
+    pub(super) fn read_sync(manifest_path: &Path) -> StorageResult<Self> {
+        let mut manifest = Self::read_without_part_records_sync(manifest_path)?;
         let upload_dir = manifest_path.parent().ok_or_else(|| {
             StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,

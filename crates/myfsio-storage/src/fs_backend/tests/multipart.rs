@@ -971,6 +971,47 @@ async fn test_complete_multipart_persists_part_sizes() {
 }
 
 #[tokio::test]
+async fn multipart_metadata_is_read_without_the_part_records() {
+    let (_dir, backend) = create_test_backend();
+    backend.create_bucket("meta-bucket").await.unwrap();
+    let metadata = HashMap::from([("x-custom".to_string(), "kept".to_string())]);
+    let upload_id = backend
+        .initiate_multipart("meta-bucket", "meta.bin", Some(metadata))
+        .await
+        .unwrap();
+    backend
+        .upload_part(
+            "meta-bucket",
+            &upload_id,
+            1,
+            Box::pin(std::io::Cursor::new(b"part-one".to_vec())),
+        )
+        .await
+        .unwrap();
+    let upload_dir = backend
+        .multipart_upload_dir("meta-bucket", &upload_id)
+        .unwrap();
+    std::fs::write(
+        FsStorageBackend::part_record_path(&upload_dir, 1),
+        "not json",
+    )
+    .unwrap();
+
+    let loaded = backend
+        .get_multipart_metadata("meta-bucket", &upload_id)
+        .await
+        .unwrap();
+    assert_eq!(loaded.get("x-custom").map(String::as_str), Some("kept"));
+    assert!(backend.list_parts("meta-bucket", &upload_id).await.is_err());
+
+    std::fs::write(upload_dir.join(MANIFEST_FILE), "not json").unwrap();
+    assert!(backend
+        .get_multipart_metadata("meta-bucket", &upload_id)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn multipart_part_records_are_constant_size_and_merge_with_legacy_manifest() {
     let (_dir, backend) = create_test_backend();
     backend.create_bucket("record-bucket").await.unwrap();
