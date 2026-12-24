@@ -1919,18 +1919,17 @@ impl ReplicationManager {
                 }
                 Err(err) => {
                     let code = sdk_error_code(&err);
-                    let msg = format!("{:?}", err);
                     tracing::error!(
-                        "Replication DELETE failed {}/{}: {}",
+                        "Replication DELETE failed {}/{}: {:?}",
                         bucket,
                         object_key,
-                        msg
+                        err
                     );
                     self.failures.add(
                         bucket,
                         ReplicationFailure {
                             object_key: object_key.to_string(),
-                            error_message: msg,
+                            error_message: sdk_error_summary(&err),
                             timestamp: now_secs(),
                             failure_count: 1,
                             bucket_name: bucket.to_string(),
@@ -2280,8 +2279,12 @@ impl ReplicationManager {
                     ),
                     None => (None, None, None, None),
                 };
-                let msg = err.to_string();
-                tracing::error!("Replication failed {}/{}: {}", bucket, object_key, msg);
+                tracing::error!(
+                    "Replication failed {}/{}: {}",
+                    bucket,
+                    object_key,
+                    err.log_detail()
+                );
                 if clears_pending {
                     self.failures.clear_pending_mpu(bucket, object_key);
                 }
@@ -2289,7 +2292,7 @@ impl ReplicationManager {
                     bucket,
                     ReplicationFailure {
                         object_key: object_key.to_string(),
-                        error_message: msg,
+                        error_message: err.message,
                         timestamp: now_secs(),
                         failure_count: 1,
                         bucket_name: bucket.to_string(),
@@ -2688,9 +2691,20 @@ fn healer_backoff_seconds(failure_count: u32) -> u64 {
 pub struct ReplicationUploadError {
     pub code: Option<String>,
     pub message: String,
+    pub detail: Option<String>,
     pub is_no_such_bucket: bool,
     pub pending_mpu: Option<PendingMpuRef>,
     pub clears_pending: bool,
+}
+
+impl ReplicationUploadError {
+    fn log_detail(&self) -> &str {
+        self.detail.as_deref().unwrap_or(&self.message)
+    }
+
+    fn is_no_such_upload(&self) -> bool {
+        self.log_detail().contains("NoSuchUpload")
+    }
 }
 
 impl std::fmt::Display for ReplicationUploadError {
@@ -2699,30 +2713,53 @@ impl std::fmt::Display for ReplicationUploadError {
     }
 }
 
-fn map_sdk_err<E, R>(err: aws_sdk_s3::error::SdkError<E, R>) -> ReplicationUploadError
+fn map_sdk_err<E>(err: aws_sdk_s3::error::SdkError<E>) -> ReplicationUploadError
 where
-    E: aws_sdk_s3::error::ProvideErrorMetadata + std::fmt::Debug,
-    R: std::fmt::Debug,
+    E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + 'static,
 {
-    let dbg = format!("{:?}", err);
-    let code = if let aws_sdk_s3::error::SdkError::ServiceError(svc) = &err {
-        svc.err().code().map(|c| c.to_string())
-    } else {
-        None
-    };
-    let is_no_such_bucket =
-        code.as_deref() == Some("NoSuchBucket") || (code.is_none() && dbg.contains("NoSuchBucket"));
+    let detail = format!("{:?}", err);
+    let code = sdk_error_code(&err);
+    let is_no_such_bucket = code.as_deref() == Some("NoSuchBucket")
+        || (code.is_none() && detail.contains("NoSuchBucket"));
     ReplicationUploadError {
         code,
-        message: dbg,
+        message: sdk_error_summary(&err),
+        detail: Some(detail),
         is_no_such_bucket,
         pending_mpu: None,
         clears_pending: false,
     }
 }
 
-fn is_no_such_upload_message(msg: &str) -> bool {
-    msg.contains("NoSuchUpload")
+fn sdk_error_summary<E>(err: &aws_sdk_s3::error::SdkError<E>) -> String
+where
+    E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + 'static,
+{
+    if let aws_sdk_s3::error::SdkError::ServiceError(svc) = err {
+        let label = match svc.err().code() {
+            Some(code) => code.to_string(),
+            None => format!("HTTP {}", svc.raw().status().as_u16()),
+        };
+        return match svc.err().message() {
+            Some(message) if !message.is_empty() => format!("{}: {}", label, message),
+            _ => label,
+        };
+    }
+    error_chain_summary(err)
+}
+
+fn error_chain_summary(err: &dyn std::error::Error) -> String {
+    let mut summary = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !summary.contains(&text) {
+            summary.push_str(": ");
+            summary.push_str(&text);
+        }
+        source = cause.source();
+    }
+    summary
 }
 
 fn sdk_error_code<E, R>(err: &aws_sdk_s3::error::SdkError<E, R>) -> Option<String>
@@ -2852,6 +2889,7 @@ async fn upload_object_single(
                     .map_err(|e| ReplicationUploadError {
                         code: None,
                         message: format!("failed to open {} for upload: {}", path.display(), e),
+                        detail: None,
                         is_no_such_bucket: false,
                         pending_mpu: None,
                         clears_pending: false,
@@ -2863,6 +2901,7 @@ async fn upload_object_single(
                     .map_err(|e| ReplicationUploadError {
                         code: None,
                         message: format!("failed to read {}: {}", path.display(), e),
+                        detail: None,
                         is_no_such_bucket: false,
                         pending_mpu: None,
                         clears_pending: false,
@@ -2874,6 +2913,7 @@ async fn upload_object_single(
                     ReplicationUploadError {
                         code: None,
                         message: format!("failed to open linked segments for upload: {}", error),
+                        detail: None,
                         is_no_such_bucket: false,
                         pending_mpu: None,
                         clears_pending: false,
@@ -2916,6 +2956,7 @@ async fn upload_object_multipart(
                 "computed invalid part plan for {}: size={} parts={} part_size={}",
                 key, file_size, total_parts, part_size
             ),
+            detail: None,
             is_no_such_bucket: false,
             pending_mpu: None,
             clears_pending: false,
@@ -3061,6 +3102,7 @@ async fn upload_object_multipart(
         let err = last_error.unwrap_or_else(|| ReplicationUploadError {
             code: Some("PartialUpload".to_string()),
             message: "multipart upload incomplete".to_string(),
+            detail: None,
             is_no_such_bucket: false,
             pending_mpu: None,
             clears_pending: false,
@@ -3076,21 +3118,22 @@ async fn upload_object_multipart(
                 .send()
                 .await;
         }
+        let context = format!(
+            "MPU incomplete for {}/{}: {} part(s) still failing after {} pass(es); {}",
+            bucket,
+            key,
+            remaining.len(),
+            MPU_MAX_RESUME_PASSES,
+            if pending.is_some() {
+                "preserving upload_id for resume"
+            } else {
+                "no source-identity available, aborting MPU"
+            }
+        );
         return Err(ReplicationUploadError {
+            message: format!("{}: {}", context, err.message),
+            detail: Some(format!("{}: {}", context, err.log_detail())),
             code: err.code.or_else(|| Some("PartialUpload".to_string())),
-            message: format!(
-                "MPU incomplete for {}/{}: {} part(s) still failing after {} pass(es); {}: {}",
-                bucket,
-                key,
-                remaining.len(),
-                MPU_MAX_RESUME_PASSES,
-                if pending.is_some() {
-                    "preserving upload_id for resume"
-                } else {
-                    "no source-identity available, aborting MPU"
-                },
-                err.message
-            ),
             is_no_such_bucket: false,
             pending_mpu: pending,
             clears_pending: aborted || stale_pending_resolved,
@@ -3112,7 +3155,7 @@ async fn upload_object_multipart(
         .await
     {
         let mut mapped = map_sdk_err(e);
-        if is_no_such_upload_message(&mapped.message) {
+        if mapped.is_no_such_upload() {
             mapped.clears_pending = true;
             return Err(mapped);
         }
@@ -3123,7 +3166,7 @@ async fn upload_object_multipart(
                 key,
                 upload_id,
                 mapped.code,
-                mapped.message
+                mapped.log_detail()
             );
             let _ = client
                 .abort_multipart_upload()
@@ -3179,13 +3222,13 @@ async fn resolve_upload_id_for_resume(
                     stale_resolved: false,
                 });
             }
-            Err(err) if is_no_such_upload_message(&err.message) => {
+            Err(err) if err.is_no_such_upload() => {
                 tracing::info!(
                     "Resume upload_id {} for {}/{} no longer valid ({}), starting fresh",
                     pending.upload_id,
                     bucket,
                     key,
-                    err.message
+                    err.log_detail()
                 );
                 stale_resolved = true;
             }
@@ -3210,6 +3253,7 @@ async fn resolve_upload_id_for_resume(
         .ok_or_else(|| ReplicationUploadError {
             code: None,
             message: "CreateMultipartUpload returned no UploadId".to_string(),
+            detail: None,
             is_no_such_bucket: false,
             pending_mpu: None,
             clears_pending: stale_resolved,
@@ -3334,6 +3378,7 @@ async fn run_part_pass(
                     last_error.get_or_insert_with(|| ReplicationUploadError {
                         code: Some("PartCancelled".to_string()),
                         message: format!("part upload task cancelled: {}", join_err),
+                        detail: None,
                         is_no_such_bucket: false,
                         pending_mpu: None,
                         clears_pending: false,
@@ -3343,6 +3388,7 @@ async fn run_part_pass(
                     let err = ReplicationUploadError {
                         code: Some("PartTaskPanic".to_string()),
                         message: format!("part upload task panicked: {}", join_err),
+                        detail: None,
                         is_no_such_bucket: false,
                         pending_mpu: None,
                         clears_pending: false,
@@ -3370,6 +3416,7 @@ async fn run_part_pass(
             last_error: last_error.unwrap_or_else(|| ReplicationUploadError {
                 code: Some("PartialUpload".to_string()),
                 message: "one or more parts failed".to_string(),
+                detail: None,
                 is_no_such_bucket: false,
                 pending_mpu: None,
                 clears_pending: false,
@@ -3417,7 +3464,7 @@ async fn upload_one_part_with_retry(
                     part_number,
                     attempt + 1,
                     max_in_place,
-                    e
+                    e.log_detail()
                 );
                 tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                 attempt += 1;
@@ -3472,6 +3519,7 @@ async fn upload_one_part(
                 source.display(),
                 e
             ),
+            detail: None,
             is_no_such_bucket: false,
             pending_mpu: None,
             clears_pending: false,
@@ -3518,6 +3566,7 @@ async fn upload_one_part(
                     stall_timeout,
                     progress.bytes_read()
                 ),
+                detail: None,
                 is_no_such_bucket: false,
                 pending_mpu: None,
                 clears_pending: false,
@@ -4778,6 +4827,91 @@ mod tests {
         server.abort();
     }
 
+    async fn failure_for_target_response(
+        status: u16,
+        body: &'static str,
+        action: &str,
+    ) -> ReplicationFailure {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback(move || async move {
+            (axum::http::StatusCode::from_u16(status).unwrap(), body)
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let failure = failure_for_endpoint(format!("http://{}", address), action).await;
+        server.abort();
+        failure
+    }
+
+    async fn failure_for_endpoint(endpoint_url: String, action: &str) -> ReplicationFailure {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = build_test_manager_at(tmp.path());
+        let connection = RemoteConnection {
+            id: "connection".to_string(),
+            name: "connection".to_string(),
+            endpoint_url,
+            access_key: "access".to_string(),
+            secret_key: "secret".to_string(),
+            region: "us-east-1".to_string(),
+            tuning: None,
+        };
+        let rule = test_rule("bucket");
+        put_pending_object(&manager, "bucket", "key").await;
+        manager.set_rule(rule.clone()).unwrap();
+        let entry = manager
+            .prepare_ledger_entry("bucket", "key", &rule, op_kind_for_action(action), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .replicate_task("bucket", "key", &rule, &connection, action, &entry.identity)
+                .await,
+            ReplicateOutcome::Failed
+        );
+        manager.failures.get("bucket", "key").unwrap()
+    }
+
+    const ACCESS_DENIED_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+        <Error><Code>AccessDenied</Code><Message>writes rejected</Message></Error>";
+
+    #[tokio::test]
+    async fn rejected_write_and_delete_record_the_error_code_and_message() {
+        for action in ["write", "delete"] {
+            let failure = failure_for_target_response(403, ACCESS_DENIED_BODY, action).await;
+            assert_eq!(failure.error_message, "AccessDenied: writes rejected");
+            assert_eq!(failure.last_error_code.as_deref(), Some("AccessDenied"));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_write_without_an_error_body_records_the_http_status() {
+        let failure = failure_for_target_response(403, "", "write").await;
+        assert_eq!(failure.error_message, "HTTP 403");
+        assert_eq!(failure.last_error_code, None);
+    }
+
+    #[tokio::test]
+    async fn unreachable_target_records_a_readable_cause() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let failure = failure_for_endpoint(format!("http://{}", address), "delete").await;
+        let message = failure.error_message;
+        assert!(message.contains("Connection refused"), "{message}");
+        assert!(!message.contains("DispatchFailure"), "{message}");
+        assert!(!message.contains('{'), "{message}");
+    }
+
+    #[test]
+    fn missing_upload_is_recognized_from_the_error_detail() {
+        let mut err = upload_err(None, "HTTP 404");
+        assert!(!err.is_no_such_upload());
+        err.detail = Some("ServiceError(NoSuchUpload(..))".to_string());
+        assert!(err.is_no_such_upload());
+    }
+
     #[tokio::test]
     async fn versioned_delete_and_delete_marker_restart_replay_actions() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4911,6 +5045,7 @@ mod tests {
         ReplicationUploadError {
             code: code.map(|s| s.to_string()),
             message: transient_msg.to_string(),
+            detail: None,
             is_no_such_bucket: false,
             pending_mpu: None,
             clears_pending: false,
@@ -4970,6 +5105,7 @@ mod tests {
         let err = ReplicationUploadError {
             code: None,
             message: "no such bucket".to_string(),
+            detail: None,
             is_no_such_bucket: true,
             pending_mpu: None,
             clears_pending: false,
