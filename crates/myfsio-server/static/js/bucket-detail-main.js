@@ -3268,12 +3268,15 @@
         const endpoint = failuresCard.dataset.clearEndpoint;
         try {
           const resp = await fetch(endpoint, { method: 'DELETE' });
-          if (resp.ok) {
-            clearFailuresModalInstance?.hide();
-            loadReplicationFailures();
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || 'Failed to clear failures');
           }
+          clearFailuresModalInstance?.hide();
+          loadReplicationFailures();
         } catch (err) {
           console.error('Failed to clear failures:', err);
+          if (window.showToast) window.showToast(err.message || 'Failed to clear failures', 'Error', 'danger');
         } finally {
           btn.disabled = false;
           btn.innerHTML = originalHtml;
