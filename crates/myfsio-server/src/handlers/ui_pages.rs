@@ -4874,9 +4874,9 @@ mod history_format_tests {
 #[cfg(test)]
 mod config_persistence_tests {
     use super::*;
-    use http_body_util::BodyExt;
     use crate::config::ServerConfig;
     use crate::session::SessionData;
+    use http_body_util::BodyExt;
 
     fn test_state(tmp: &tempfile::TempDir) -> AppState {
         let config_dir = tmp.path().join(".myfsio.sys").join("config");

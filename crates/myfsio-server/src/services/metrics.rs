@@ -717,7 +717,8 @@ impl MetricsService {
     }
 
     fn collect_span(&self, span_seconds: u64, scope: MetricsScope) -> RangeWindow {
-        let span_seconds = span_seconds.min(self.config.retention_hours.max(1).saturating_mul(3600));
+        let span_seconds =
+            span_seconds.min(self.config.retention_hours.max(1).saturating_mul(3600));
         let now = now_secs();
         let cutoff = now - span_seconds as f64;
         let (snapshots, live, window_start) = {
