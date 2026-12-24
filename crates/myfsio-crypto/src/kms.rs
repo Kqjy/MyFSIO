@@ -131,11 +131,6 @@ impl KmsService {
             .map_err(|_| CryptoError::DecryptionFailed(0))
     }
 
-    async fn save(&self) -> Result<(), CryptoError> {
-        let keys = self.keys.read().await;
-        self.persist(&keys)
-    }
-
     fn persist(&self, keys: &[KmsKey]) -> Result<(), CryptoError> {
         let store = KmsStore {
             keys: keys.to_vec(),
